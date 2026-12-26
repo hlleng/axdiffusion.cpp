@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <unistd.h>
 
 #include "arena.hpp"
@@ -19,7 +20,71 @@ std::atomic<size_t> g_fake_allocations{0};   // DeviceBuffer constructions so fa
 std::atomic<int> g_fake_read_delay_us{0};    // slow disk
 std::atomic<int> g_fake_fail_read_after{-1}; // fail the n-th read from now (-1: never)
 
+using FakeKernelFn = std::function<void(const std::string &path, const Bindings &inputs, const Bindings &outputs)>;
+FakeKernelFn g_fake_kernel_fn;
+
+struct FakeModelIO {
+    std::vector<std::pair<std::string, size_t>> inputs;
+    std::vector<std::pair<std::string, size_t>> outputs;
+};
+using FakeModelIOFn = std::function<FakeModelIO(const std::string &path)>;
+FakeModelIOFn g_fake_model_io_fn;
+
+Runtime::Runtime(int device) : device_(device) {}
+Runtime::~Runtime() = default;
+void Runtime::cmm(size_t &used, size_t &total) const {
+    used = g_fake_live_bytes.load();
+    total = size_t(64) << 30;
+}
+void Runtime::bind_thread() const {}
 void Runtime::bind_current_thread() {}
+
+Stream::Stream() = default;
+Stream::~Stream() = default;
+void Stream::sync() {}
+
+Model::Model(const std::string &path) : path_(path) {
+    if (g_fake_model_io_fn) {
+        auto io = g_fake_model_io_fn(path_);
+        for (const auto &kv : io.inputs) inputs_.push_back({kv.first, kv.second});
+        for (const auto &kv : io.outputs) outputs_.push_back({kv.first, kv.second});
+    }
+}
+Model::~Model() = default;
+void Model::run(const Bindings &inputs, const Bindings &outputs) {
+    if (g_fake_kernel_fn) g_fake_kernel_fn(path_, inputs, outputs);
+}
+void Model::submit(Stream &, const Bindings &inputs, const Bindings &outputs) {
+    if (g_fake_kernel_fn) g_fake_kernel_fn(path_, inputs, outputs);
+}
+bool Model::has_input(const std::string &name) const {
+    for (const auto &i : inputs_)
+        if (i.name == name) return true;
+    return false;
+}
+size_t Model::input_size(const std::string &name) const {
+    for (const auto &i : inputs_)
+        if (i.name == name) return size_t(i.size);
+    return 0;
+}
+size_t Model::output_size(const std::string &name) const {
+    for (const auto &o : outputs_)
+        if (o.name == name) return size_t(o.size);
+    return 0;
+}
+std::vector<std::string> Model::input_names() const {
+    std::vector<std::string> r;
+    for (const auto &i : inputs_) r.push_back(i.name);
+    return r;
+}
+std::vector<std::string> Model::output_names() const {
+    std::vector<std::string> r;
+    for (const auto &o : outputs_) r.push_back(o.name);
+    return r;
+}
+std::string Model::describe() const { return path_; }
+void Model::bind(const Bindings &, const Bindings &) {}
+Buf Model::default_output(const std::string &, size_t) { return Buf(); }
 
 Buf Buf::view(size_t offset, size_t n) const {
     if (offset + n > size) fail("device buffer view out of range");
@@ -127,6 +192,11 @@ Buf TensorBank::get(const std::string &name) const {
     auto it = entries_.find(name);
     if (it == entries_.end()) fail("tensor '" + name + "' not found in bank " + name_);
     return it->second;
+}
+
+void materialize_parallel(const std::vector<TensorBank *> &banks, unsigned) {
+    for (TensorBank *b : banks)
+        if (b) b->materialize();
 }
 
 }  // namespace axd
