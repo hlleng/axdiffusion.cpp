@@ -24,6 +24,7 @@
 #include "safetensors.hpp"
 #include "task.hpp"
 #include "video_host.hpp"
+#include "video_lora.hpp"
 
 namespace axd {
 
@@ -61,6 +62,14 @@ struct VideoDitResult {
     std::vector<float> video_rows;  // [video_rows,96], final latent-space rows
     std::vector<float> audio_rows;  // [2*audio_t,32]
     int used = 0, padded = 0;
+    int executed_steps = 0;
+};
+
+struct VideoDitBatchResult {
+    std::vector<std::vector<float>> video_rows;  // K entries, each [video_rows,96]
+    std::vector<std::vector<float>> audio_rows;  // K entries, each [2*audio_t,32]
+    int used = 0, padded = 0;
+    int executed_steps = 0;
 };
 
 // Debug tensors collected during one sampling step.  Declared here because
@@ -87,14 +96,19 @@ public:
     int max_text_rows(const vhost::Geometry &g, int cond_frames, bool lora) const;
     int max_text_rows(const vhost::Geometry &g, const std::vector<std::array<int, 2>> &reference_latent_hw,
                       bool lora) const;
+    int max_text_rows(const vhost::Geometry &g, const std::vector<vhost::RefBlockSpec> &ref_blocks,
+                      bool lora) const;
+    int max_refiner_rows() const;
+    // Maximum packed sequence rows supported by the active DiT kernels (40960 NVFP4 resident / 51200+ FP8 stream).
+    int max_sequence_rows(bool lora) const;
     int pick_padded(int used, bool lora) const;
 
     // cond_rows is empty for text-to-video.  FL2VA uses cond_frames=1..2 and an
     // empty reference_latent_hw; Ref2VA uses one reference_latent_hw entry per
-    // image and cond_frames=0.  cond_rows is already condition-noised and
-    // patchified to [sum(rows),96].
+    // image (or ref_blocks for mixed image/video/audio) and cond_frames=0.
     // The initial video/audio rows are updated in place through the sampler.
-    std::vector<uint16_t> refine_text_rows(const std::vector<uint16_t> &text_hidden, int text_rows);
+    std::vector<uint16_t> refine_text_rows(const std::vector<uint16_t> &text_hidden, int text_rows,
+                                           const VideoLoraSet *lora_set = nullptr);
     VideoDitResult run(const std::vector<uint16_t> &text_hidden, int text_rows, const vhost::Geometry &g,
                        int cond_frames, const std::vector<std::array<int, 2>> &reference_latent_hw,
                        const std::vector<int32_t> &text_tags,
@@ -102,7 +116,46 @@ public:
                        std::vector<float> &audio_rows, int steps, bool lora, Timing &timing,
                        Progress *progress = nullptr, const char *stage = "denoise",
                        const std::vector<uint16_t> *refined_override = nullptr,
-                       const std::vector<int> *keyframe_indices = nullptr);
+                       const std::vector<int> *keyframe_indices = nullptr,
+                       int stop_step = 0,
+                       const VideoLoraSet *lora_set = nullptr);
+    VideoDitResult run_ref(const std::vector<uint16_t> &text_hidden, int text_rows, const vhost::Geometry &g,
+                           const std::vector<vhost::RefBlockSpec> &ref_blocks,
+                           const std::vector<int32_t> &text_tags,
+                           const std::vector<float> &cond_video_rows,
+                           const std::vector<float> &cond_audio_rows,
+                           std::vector<float> &video_rows,
+                           std::vector<float> &audio_rows, int steps, bool lora, Timing &timing,
+                           Progress *progress = nullptr, const char *stage = "denoise",
+                           const std::vector<uint16_t> *refined_override = nullptr,
+                           int stop_step = 0,
+                           const VideoLoraSet *lora_set = nullptr);
+    // Lockstep multi-seed execution: runs K seeds (1..8) through every block before releasing
+    // the streamed block slot, sharing StreamWs, RoPE, AdaLN and text refinement across all K seeds.
+    VideoDitBatchResult run_batch(const std::vector<uint16_t> &text_hidden, int text_rows, const vhost::Geometry &g,
+                                  int cond_frames, const std::vector<std::array<int, 2>> &reference_latent_hw,
+                                  const std::vector<int32_t> &text_tags,
+                                  const std::vector<std::vector<float>> &cond_rows_batch,
+                                  std::vector<std::vector<float>> &video_rows_batch,
+                                  std::vector<std::vector<float>> &audio_rows_batch,
+                                  int steps, bool lora, Timing &timing,
+                                  Progress *progress = nullptr, const char *stage = "denoise",
+                                  const std::vector<uint16_t> *refined_override = nullptr,
+                                  const std::vector<int> *keyframe_indices = nullptr,
+                                  int stop_step = 0,
+                                  const VideoLoraSet *lora_set = nullptr);
+    VideoDitBatchResult run_batch_ref(const std::vector<uint16_t> &text_hidden, int text_rows, const vhost::Geometry &g,
+                                      const std::vector<vhost::RefBlockSpec> &ref_blocks,
+                                      const std::vector<int32_t> &text_tags,
+                                      const std::vector<std::vector<float>> &cond_video_rows_batch,
+                                      const std::vector<std::vector<float>> &cond_audio_rows_batch,
+                                      std::vector<std::vector<float>> &video_rows_batch,
+                                      std::vector<std::vector<float>> &audio_rows_batch,
+                                      int steps, bool lora, Timing &timing,
+                                      Progress *progress = nullptr, const char *stage = "denoise",
+                                      const std::vector<uint16_t> *refined_override = nullptr,
+                                      int stop_step = 0,
+                                      const VideoLoraSet *lora_set = nullptr);
 
 private:
     struct Kernel {
@@ -117,27 +170,66 @@ private:
     struct Shape;
     struct Refiner;
     struct StreamWs;
+    struct LoraLayerBuf;
 
     Kernel &block_kernel(int padded, int used, bool lora);
     Kernel &final_kernel(int padded);
     Kernel &refiner_kernel(int rows, bool norm);
     Shape &shape(int padded);
     Refiner &refiner_workspace(int rows);
+    const std::array<Buf, 8> &upload_lora_layer(const VideoLoraSet &set, int layer);
     // FP8 stream blocks
     // K/V capacity in rows of the stream kernel set: the largest one, or the smallest that holds `need` rows
     int stream_kv(bool lora, int need = 0) const;
     Kernel &stream_kernel(std::vector<Kernel> &set, const char *what, bool lora, int kv);
     StreamWs &stream_workspace(int kv, int chunks);
-    Buf run_blocks_stream(Shape &s, const vhost::Layout &layout, int padded, const std::vector<float> &t_emb, bool lora,
-                          VideoDitStepDebug *debug);
+    void run_blocks_stream_batch(Shape &s, std::vector<Buf> &cur, Buf &scratch, const vhost::Layout &layout,
+                                 int padded, const std::vector<float> &t_emb,
+                                 const vhost::StepIndices &si, bool lora, const VideoLoraSet *lora_set,
+                                 Progress *progress, VideoDitStepDebug *debug);
+    void run_blocks_resident_batch(Shape &s, std::vector<Buf> &cur, Buf &scratch, const vhost::Layout &layout,
+                                   int padded, const std::vector<float> &t_emb,
+                                   const vhost::StepIndices &si, bool lora, const VideoLoraSet *lora_set,
+                                   Progress *progress, VideoDitStepDebug *debug);
     void run_final_stream(Shape &s, const Buf &x, int padded);
-    void refine_text(const std::vector<uint16_t> &text_hidden, int text_rows, std::vector<uint16_t> &out);
+    void run_final_resident(Shape &s, const Buf &x, int padded);
+    void pack_hidden_host(const vhost::Layout &layout, int padded, const std::vector<uint16_t> &refined,
+                          const std::vector<float> &video_rows, const std::vector<float> &audio_rows,
+                          const std::vector<float> &cond_video_rows, const std::vector<float> &cond_audio_rows,
+                          std::vector<uint16_t> &packed) const;
+    void refine_text(const std::vector<uint16_t> &text_hidden, int text_rows, std::vector<uint16_t> &out,
+                     const VideoLoraSet *lora_set = nullptr);
+    VideoDitResult run_layout(const std::vector<uint16_t> &text_hidden, const vhost::Layout &layout,
+                              const std::vector<float> &cond_video_rows, const std::vector<float> &cond_audio_rows,
+                              std::vector<float> &video_rows, std::vector<float> &audio_rows, int steps, bool lora,
+                              Timing &timing, Progress *progress, const char *stage,
+                              const std::vector<uint16_t> *refined_override, int stop_step,
+                              const VideoLoraSet *lora_set);
+    VideoDitBatchResult run_batch_layout(const std::vector<uint16_t> &text_hidden, const vhost::Layout &layout,
+                                         const std::vector<std::vector<float>> &cond_video_rows_batch,
+                                         const std::vector<std::vector<float>> &cond_audio_rows_batch,
+                                         std::vector<std::vector<float>> &video_rows_batch,
+                                         std::vector<std::vector<float>> &audio_rows_batch, int steps, bool lora,
+                                         Timing &timing, Progress *progress, const char *stage,
+                                         const std::vector<uint16_t> *refined_override, int stop_step,
+                                         const VideoLoraSet *lora_set);
     void run_step(int step, const vhost::Layout &layout, int padded, const std::vector<uint16_t> &refined,
                   const std::vector<float> &video_rows, const std::vector<float> &audio_rows,
-                  const std::vector<float> &cond_rows, float sigma_video, float sigma_audio, bool lora,
-                  Timing &timing,
+                  const std::vector<float> &cond_video_rows, const std::vector<float> &cond_audio_rows,
+                  float sigma_video, float sigma_audio, bool lora,
+                  const VideoLoraSet *lora_set, Timing &timing, Progress *progress,
                   std::vector<float> &video_velocity, std::vector<float> &audio_velocity,
                   VideoDitStepDebug *debug = nullptr);
+    void run_step_batch(int step, const vhost::Layout &layout, int padded, const std::vector<uint16_t> &refined,
+                        const std::vector<std::vector<float>> &video_rows_batch,
+                        const std::vector<std::vector<float>> &audio_rows_batch,
+                        const std::vector<std::vector<float>> &cond_video_rows_batch,
+                        const std::vector<std::vector<float>> &cond_audio_rows_batch,
+                        const std::vector<DeviceBuffer> &extra_x,
+                        float sigma_video, float sigma_audio, bool lora, const VideoLoraSet *lora_set,
+                        Progress *progress,
+                        std::vector<std::vector<float>> &video_velocities,
+                        std::vector<std::vector<float>> &audio_velocities);
 
     const ModelDir &dir_;
     const VideoDitWeights &w_;
@@ -145,6 +237,7 @@ private:
     std::vector<Kernel> stream_qkv_, stream_attn_, stream_mlp_, stream_final_;
     std::vector<Kernel> stream_attn_exact_, stream_mlp_exact_;
     std::unique_ptr<StreamWs> stream_ws_;
+    std::unique_ptr<LoraLayerBuf> lora_layer_buf_;
     std::map<int, std::unique_ptr<Shape>> shapes_;
     std::map<int, std::unique_ptr<Refiner>> refiners_ws_;
     std::unique_ptr<Stream> stream_;

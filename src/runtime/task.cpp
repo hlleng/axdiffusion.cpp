@@ -23,4 +23,24 @@ bool parse_task(const std::string &s, Task &t) {
     return false;
 }
 
+const char *seed_mode_name(SeedMode m) {
+    switch (m) {
+        case SeedMode::native: return "native";
+        case SeedMode::pyramid: return "pyramid";
+    }
+    return "native";
+}
+
+bool parse_seed_mode(const std::string &s, SeedMode &m) {
+    if (s == "native") {
+        m = SeedMode::native;
+        return true;
+    }
+    if (s == "pyramid") {
+        m = SeedMode::pyramid;
+        return true;
+    }
+    return false;
+}
+
 }  // namespace axd

@@ -266,11 +266,22 @@ std::vector<float> crop_to_patches(const std::vector<float> &latent, int channel
 }
 
 std::vector<float> vit_pixel_values(const Image &img, std::array<int, 3> &grid) {
-    if (img.width % 32 || img.height % 32) fail("ViT input must be a multiple of 32 pixels");
-    const int gh = img.height / kVitPatch, gw = img.width / kVitPatch, m = kVitMerge, P = kVitPatch;
+    return vit_pixel_values_video_block(img, img, grid);
+}
+
+std::vector<float> vit_pixel_values_video_block(const Image &frame0, const Image &frame1,
+                                                std::array<int, 3> &grid) {
+    if (frame0.width != frame1.width || frame0.height != frame1.height)
+        fail("ViT video block frames must have identical dimensions");
+    if (frame0.width % 32 || frame0.height % 32) fail("ViT input must be a multiple of 32 pixels");
+    if (frame0.rgb.size() != size_t(frame0.width) * frame0.height * 3 ||
+        frame1.rgb.size() != size_t(frame1.width) * frame1.height * 3)
+        fail("ViT video block RGB buffer size mismatch");
+    const int gh = frame0.height / kVitPatch, gw = frame0.width / kVitPatch, m = kVitMerge, P = kVitPatch;
     const int feat = 3 * kVitTemporal * P * P;  // 1536
     grid = {1, gh, gw};
     std::vector<float> out(size_t(gh) * gw * feat);
+    const Image *frames[2] = {&frame0, &frame1};
     size_t row = 0;
     for (int bh = 0; bh < gh / m; ++bh)
         for (int bw = 0; bw < gw / m; ++bw)
@@ -278,13 +289,15 @@ std::vector<float> vit_pixel_values(const Image &img, std::array<int, 3> &grid) 
                 for (int mw = 0; mw < m; ++mw, ++row) {
                     float *o = &out[row * feat];
                     for (int c = 0; c < 3; ++c)
-                        for (int t = 0; t < kVitTemporal; ++t)
+                        for (int t = 0; t < kVitTemporal; ++t) {
+                            const Image &img = *frames[t];
                             for (int py = 0; py < P; ++py)
                                 for (int px = 0; px < P; ++px) {
                                     int y = (bh * m + mh) * P + py, x = (bw * m + mw) * P + px;
                                     float v = float(img.rgb[(size_t(y) * img.width + x) * 3 + c]) / 255.0f;
                                     o[((c * kVitTemporal + t) * P + py) * P + px] = (v - 0.5f) / 0.5f;
                                 }
+                        }
                 }
     return out;
 }

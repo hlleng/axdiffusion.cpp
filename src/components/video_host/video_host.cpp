@@ -59,6 +59,11 @@ int align_frame_count(int frames) {
     return frames + ((5 - frames) % 17 + 17) % 17;
 }
 
+int align_ref_video_frames(int frames) {
+    if (frames < 5) fail("reference video needs at least 5 frames (~0.2s at 24 fps)");
+    return frames - ((frames - 5) % 17);
+}
+
 int video_latent_t(int frame_count) {
     if (frame_count <= 5) return 2;
     return ((frame_count - 5) / 17) * 5 + 2;
@@ -118,33 +123,79 @@ Layout packed_layout(const Geometry &g, int text_len, int cond_frames,
     } else {
         l.text_tags.assign(text_len, 1);
     }
-    l.cond_rows = cond_frames * g.frame_rows;
+    l.cond_video_rows = cond_frames * g.frame_rows;
+    l.cond_audio_rows = 0;
+    l.cond_rows = l.cond_video_rows;
     l.used = text_len + l.cond_rows + g.audio_rows + g.video_rows;
     return l;
 }
 
 Layout packed_layout(const Geometry &g, int text_len, const std::vector<std::array<int, 2>> &reference_latent_hw,
                      const std::vector<int32_t> *text_tags) {
-    if (text_len <= 0) fail("text row count must be positive");
     if (reference_latent_hw.empty()) fail("Ref2VA needs at least one reference image");
+    std::vector<RefBlockSpec> refs;
+    refs.reserve(reference_latent_hw.size());
+    for (auto hw : reference_latent_hw) {
+        RefBlockSpec spec;
+        spec.kind = Layout::RefKind::image;
+        spec.latent_t = 1;
+        spec.latent_h = hw[0];
+        spec.latent_w = hw[1];
+        spec.ref_audio_t = 0;
+        refs.push_back(spec);
+    }
+    return packed_layout(g, text_len, refs, text_tags);
+}
+
+Layout packed_layout(const Geometry &g, int text_len, const std::vector<RefBlockSpec> &refs,
+                     const std::vector<int32_t> *text_tags) {
+    if (text_len <= 0) fail("text row count must be positive");
+    if (refs.empty()) fail("Ref2VA needs at least one reference block");
     Layout l;
     l.g = g;
     l.text_len = text_len;
-    l.cond_frames = int(reference_latent_hw.size());
+    l.cond_frames = int(refs.size());
     if (text_tags) {
         if (int(text_tags->size()) != text_len) fail("text tag count does not match text rows");
         l.text_tags = *text_tags;
     } else {
         l.text_tags.assign(text_len, 1);
     }
-    for (auto hw : reference_latent_hw) {
-        if (hw[0] <= 0 || hw[1] <= 0 || hw[0] % 2 || hw[1] % 2)
-            fail("reference latent height/width must be positive and even");
+    for (const auto &spec : refs) {
         Layout::CondBlock b;
-        b.latent_h = hw[0];
-        b.latent_w = hw[1];
-        b.rows = (b.latent_h / 2) * (b.latent_w / 2);
-        l.cond_rows += b.rows;
+        b.kind = spec.kind;
+        if (spec.kind == Layout::RefKind::image) {
+            if (spec.latent_h <= 0 || spec.latent_w <= 0 || spec.latent_h % 2 || spec.latent_w % 2)
+                fail("reference latent height/width must be positive and even");
+            b.latent_t = 1;
+            b.latent_h = spec.latent_h;
+            b.latent_w = spec.latent_w;
+            b.ref_audio_t = 0;
+            b.rows = (b.latent_h / 2) * (b.latent_w / 2);
+            b.audio_rows = 0;
+        } else if (spec.kind == Layout::RefKind::audio) {
+            if (spec.ref_audio_t < 0) fail("reference audio latent length must be non-negative");
+            b.latent_t = 0;
+            b.latent_h = 0;
+            b.latent_w = 0;
+            b.ref_audio_t = spec.ref_audio_t;
+            b.rows = 0;
+            b.audio_rows = 2 * spec.ref_audio_t;
+        } else {  // video or video_audio
+            if (spec.latent_t <= 0) fail("reference video latent_t must be positive");
+            if (spec.latent_h <= 0 || spec.latent_w <= 0 || spec.latent_h % 2 || spec.latent_w % 2)
+                fail("reference video latent height/width must be positive and even");
+            if (spec.ref_audio_t < 0) fail("reference video audio latent length must be non-negative");
+            b.latent_t = spec.latent_t;
+            b.latent_h = spec.latent_h;
+            b.latent_w = spec.latent_w;
+            b.ref_audio_t = spec.ref_audio_t;
+            b.rows = spec.latent_t * (b.latent_h / 2) * (b.latent_w / 2);
+            b.audio_rows = 2 * spec.ref_audio_t;
+        }
+        l.cond_video_rows += b.rows;
+        l.cond_audio_rows += b.audio_rows;
+        l.cond_rows += b.rows + b.audio_rows;
         l.cond_blocks.push_back(b);
     }
     l.used = text_len + l.cond_rows + g.audio_rows + g.video_rows;
@@ -174,15 +225,26 @@ TextPresentation text_presentation_multi(const std::vector<std::vector<int32_t>>
                                          const std::vector<int> &image_tokens, int vision_start_id,
                                          int image_pad_id, int vision_end_id) {
     if (label_ids.size() != image_tokens.size()) fail("one label per reference image is required");
+    std::vector<PresentationPart> parts;
+    parts.reserve(image_tokens.size());
+    for (size_t img = 0; img < image_tokens.size(); ++img) parts.push_back({label_ids[img], image_tokens[img]});
+    return text_presentation_parts(parts, prompt_ids, vision_start_id, image_pad_id, vision_end_id);
+}
+
+TextPresentation text_presentation_parts(const std::vector<PresentationPart> &parts,
+                                         const std::vector<int32_t> &prompt_ids, int vision_start_id,
+                                         int image_pad_id, int vision_end_id) {
     TextPresentation p;
-    for (size_t img = 0; img < image_tokens.size(); ++img) {
-        if (image_tokens[img] < 0) fail("image token count must be non-negative");
-        for (int32_t id : label_ids[img]) p.ids.push_back(id), p.tags.push_back(1), p.mm_types.push_back(0);
-        p.ids.push_back(vision_start_id), p.tags.push_back(0), p.mm_types.push_back(0);
-        for (int i = 0; i < image_tokens[img]; ++i)
-            p.ids.push_back(image_pad_id), p.tags.push_back(0), p.mm_types.push_back(1);
-        p.ids.push_back(vision_end_id), p.tags.push_back(0), p.mm_types.push_back(0);
-        p.image_tokens += image_tokens[img];
+    for (const auto &part : parts) {
+        if (part.vision_tokens < 0) fail("vision token count must be non-negative");
+        for (int32_t id : part.label_ids) p.ids.push_back(id), p.tags.push_back(1), p.mm_types.push_back(0);
+        if (part.vision_tokens > 0) {
+            p.ids.push_back(vision_start_id), p.tags.push_back(0), p.mm_types.push_back(0);
+            for (int i = 0; i < part.vision_tokens; ++i)
+                p.ids.push_back(image_pad_id), p.tags.push_back(0), p.mm_types.push_back(1);
+            p.ids.push_back(vision_end_id), p.tags.push_back(0), p.mm_types.push_back(0);
+            p.image_tokens += part.vision_tokens;
+        }
     }
     for (int32_t id : prompt_ids) p.ids.push_back(id), p.tags.push_back(1), p.mm_types.push_back(0);
     p.prompt_tokens = int(prompt_ids.size());
@@ -197,6 +259,37 @@ std::array<int, 2> reference_image_size(int width, int height, int short_edge) {
     const double scale = double(short_edge) / std::min(width, height);
     auto axis = [&](int v) { return std::max(32, int(std::nearbyint(v * scale / 32.0)) * 32); };
     return {axis(width), axis(height)};
+}
+
+std::array<int, 2> ref_video_canvas(int width, int height, int short_edge) {
+    if (width <= 0 || height <= 0 || short_edge <= 0) fail("reference video size and short edge must be positive");
+    const auto cap = video_canvas(short_edge, double(width), double(height));
+    if (int64_t(width) * height < int64_t(cap[0]) * cap[1]) {
+        auto axis = [](int v) { return std::max(32, int(std::nearbyint(double(v) / 32.0)) * 32); };
+        return {axis(width), axis(height)};
+    }
+    return cap;
+}
+
+std::vector<VideoVitBlock> ref_video_vit_blocks(int frame_count, int fps) {
+    if (frame_count <= 0) fail("reference video frame count must be positive");
+    if (fps <= 0) fail("reference video fps must be positive");
+    const int stride = std::max(1, fps / 2);  // 2 fps sampling (stride = 12 at 24 fps)
+    std::vector<int> idx;
+    std::vector<double> ts;
+    for (int f = 0; f < frame_count; f += stride) {
+        idx.push_back(f);
+        ts.push_back(double(ts.size()) / 2.0);
+    }
+    if (idx.size() % 2 == 1) {
+        idx.push_back(idx.back());
+        ts.push_back(ts.back());
+    }
+    std::vector<VideoVitBlock> blocks;
+    blocks.reserve(idx.size() / 2);
+    for (size_t i = 0; i < idx.size(); i += 2)
+        blocks.push_back({idx[i], idx[i + 1], (ts[i] + ts[i + 1]) / 2.0});
+    return blocks;
 }
 
 std::vector<float> time_shift_sigmas(int steps, float shift) {
@@ -275,7 +368,7 @@ std::string nearest_video_aspect(int width, int height) {
 }
 
 bool valid_preset(int width, int height, double duration) {
-    if (duration != 3 && duration != 5) return false;
+    if (duration != 3 && duration != 5 && duration != 6 && duration != 8 && duration != 10) return false;
     for (int se : {480, 360, 240}) {
         const auto c = video_canvas(se, 16, 9);
         if (c[0] == width && c[1] == height) return true;
@@ -299,23 +392,65 @@ int select_video_tier(int used, const std::vector<VideoTier> &tiers) {
 StepIndices step_indices(const Layout &layout, int padded, float sigma_video, float sigma_audio) {
     const float tv = 1.0f - sigma_video;
     const float ta = 1.0f - sigma_audio;
-    const float tk = std::max(tv, 0.999f);
-    float vals[3] = {tv, ta, tk};
-    std::sort(vals, vals + 3);
+    const float tk_vis = std::max(tv, 0.999f);
+    const float tk_aud = std::max(ta, 1.0f);
+
+    StepIndices o;
+    float vals[3] = {0.0f, 0.0f, 0.0f};
     int n = 0;
-    for (float v : vals)
-        if (n == 0 || v != vals[n - 1]) vals[n++] = v;
-    for (int i = n; i < 3; ++i) vals[i] = vals[n - 1];
+    auto push_unique = [&](const std::vector<float> &raw) {
+        std::vector<float> sorted = raw;
+        std::sort(sorted.begin(), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        n = int(sorted.size());
+        if (n > 3) fail("internal timestep slot overflow");
+        for (int i = 0; i < n; ++i) vals[i] = sorted[size_t(i)];
+        for (int i = n; i < 3; ++i) vals[i] = vals[n - 1];
+    };
     auto slot = [&](float v) {
         for (int i = 0; i < n; ++i)
             if (vals[i] == v) return i;
         fail("internal timestep slot mismatch");
     };
-    StepIndices o;
+
+    int slot_video = 0, slot_text = 0, slot_audio = 0, slot_cond_vis = 0, slot_cond_aud = 0;
+    if (!layout.has_ref_audio()) {
+        push_unique({tv, ta, tk_vis});
+        slot_video = slot(tv);
+        slot_text = slot(tv);
+        slot_audio = slot(ta);
+        slot_cond_vis = slot(tk_vis);
+        slot_cond_aud = slot_cond_vis;
+    } else {
+        std::vector<float> cand = {tv, ta, tk_aud};
+        if (layout.has_ref_visual()) cand.push_back(tk_vis);
+        std::sort(cand.begin(), cand.end());
+        cand.erase(std::unique(cand.begin(), cand.end()), cand.end());
+        if (cand.size() <= 3) {
+            push_unique(cand);
+            slot_video = slot(tv);
+            slot_text = slot(tv);
+            slot_audio = slot(ta);
+            slot_cond_vis = layout.has_ref_visual() ? slot(tk_vis) : slot_video;
+            slot_cond_aud = slot(tk_aud);
+        } else {
+            // 4 distinct timesteps: tv, ta, tk_vis (0.999, visual tag 0), tk_aud (1.0, audio tag 2).
+            // Since tk_vis != tv and tk_vis != ta, tag=2 of slot_cond_vis is otherwise unused and hosts tk_aud.
+            push_unique({tv, ta, tk_vis});
+            slot_video = slot(tv);
+            slot_text = slot(tv);
+            slot_audio = slot(ta);
+            slot_cond_vis = slot(tk_vis);
+            slot_cond_aud = slot_cond_vis;
+            o.has_audio_cond_override = true;
+            o.audio_cond_slot = slot_cond_aud;
+            o.audio_cond_timestep = tk_aud;
+        }
+    }
+
     for (int i = 0; i < 3; ++i) o.timesteps[i] = vals[i];
     o.combined.assign(padded, 0);
     o.inverse.assign(padded, 0);
-    const int slot_video = slot(tv), slot_text = slot(tv), slot_audio = slot(ta), slot_cond = slot(tk);
     int r = 0;
     auto fill = [&](int count, uint32_t tag, int s) {
         for (int i = 0; i < count; ++i, ++r) {
@@ -329,7 +464,14 @@ StepIndices step_indices(const Layout &layout, int padded, float sigma_video, fl
         o.combined[r] = uint32_t(tag) + uint32_t(3 * slot_text);
         o.inverse[r] = slot_text;
     }
-    fill(layout.cond_rows, 0u, slot_cond);
+    if (layout.cond_blocks.empty()) {
+        fill(layout.cond_rows, 0u, slot_cond_vis);
+    } else {
+        for (const auto &b : layout.cond_blocks) {
+            if (b.audio_rows > 0) fill(b.audio_rows, 2u, slot_cond_aud);
+            if (b.rows > 0) fill(b.rows, 0u, slot_cond_vis);
+        }
+    }
     fill(layout.g.audio_rows, 2u, slot_audio);
     fill(layout.g.video_rows, 0u, slot_video);
     if (r != layout.used) fail("packed layout row mismatch");
@@ -361,28 +503,37 @@ std::vector<std::array<double, 3>> packed_positions(const Layout &layout) {
     std::vector<double> hg(g.latent_h / 2), wg(g.latent_w / 2);
     for (int i = 0; i < int(hg.size()); ++i) hg[i] = axis_grid(g.latent_h, g.latent_h, g.latent_w, i);
     for (int i = 0; i < int(wg.size()); ++i) wg[i] = axis_grid(g.latent_w, g.latent_h, g.latent_w, i);
-    std::vector<double> tg(g.latent_t);
     static constexpr double span[5] = {5.0 / 3, 20.0 / 3, 20.0 / 3, 20.0 / 3, 20.0 / 3};
-    const int reference_count = int(layout.cond_blocks.size());
-    const double audio_origin = double(layout.text_len + reference_count);
-    // FL2VA starts video at text_len; Ref2VA pushes both audio and video after
-    // the reference-image blocks.  They share the same temporal origin; the
-    // audio rows do not advance it (verified against golden position_grid_fp64).
-    const double video_origin = reference_count ? audio_origin : double(layout.text_len);
-    tg[0] = video_origin;
-    double acc = 0;
-    for (int k = 1; k < g.latent_t; ++k) {
-        acc += span[(k - 1) % 5];
-        tg[k] = video_origin + acc;
-    }
+    auto video_span_sum = [&](int n) {
+        double s = 0.0;
+        for (int k = 0; k < n; ++k) s += span[k % 5];
+        return s;
+    };
+    auto emit_audio = [&](int &r, double origin, int rt, double w_low, double w_high) {
+        for (int c = 0; c < 2; ++c)
+            for (int t = 0; t < rt; ++t)
+                pos[r++] = {origin + double(t), 0.0, c == 0 ? w_low : w_high};
+    };
+    auto emit_video = [&](int &r, double origin, int vt, const std::vector<double> &vhg,
+                          const std::vector<double> &vwg) {
+        double acc = 0.0;
+        for (int k = 0; k < vt; ++k) {
+            if (k > 0) acc += span[(k - 1) % 5];
+            const double tk = origin + acc;
+            for (size_t y = 0; y < vhg.size(); ++y)
+                for (size_t x = 0; x < vwg.size(); ++x) pos[r++] = {tk, vhg[y], vwg[x]};
+        }
+    };
+
     int r = 0;
     for (int i = 0; i < layout.text_len; ++i) pos[r++] = {double(i), 0.0, 0.0};
+
+    double cursor = double(layout.text_len);
     if (layout.cond_blocks.empty()) {
         // Upstream packed_sequence.py: a first-frame block sits at the video origin, a last-frame block at
         // origin + (full temporal span) - 5/3, where the span sums 5/3 * (1, 4, 4, 4, 4)[k % 5] over all
         // latent frames.
-        double total_span = 0;
-        for (int k = 0; k < g.latent_t; ++k) total_span += k % 5 == 0 ? 5.0 / 3 : 20.0 / 3;
+        const double total_span = video_span_sum(g.latent_t);
         for (int b = 0; b < layout.cond_frames; ++b) {
             const int anchor = b < int(layout.keyframe_indices.size()) ? layout.keyframe_indices[b] : 0;
             const double t = anchor == 0 ? double(layout.text_len) : double(layout.text_len) + total_span - 5.0 / 3;
@@ -392,23 +543,31 @@ std::vector<std::array<double, 3>> packed_positions(const Layout &layout) {
             }
         }
     } else {
-        for (size_t img = 0; img < layout.cond_blocks.size(); ++img) {
-            const auto &b = layout.cond_blocks[img];
-            for (int y = 0; y < b.latent_h / 2; ++y)
-                for (int x = 0; x < b.latent_w / 2; ++x)
-                    pos[r++] = {double(layout.text_len) + double(img), axis_grid(b.latent_h, b.latent_h, b.latent_w, y),
-                                axis_grid(b.latent_w, b.latent_h, b.latent_w, x)};
+        // Exact ComfyUI PackedLayout ref block ordering and _ref_t_span advancement.
+        for (const auto &b : layout.cond_blocks) {
+            if (b.kind == Layout::RefKind::image) {
+                for (int y = 0; y < b.latent_h / 2; ++y)
+                    for (int x = 0; x < b.latent_w / 2; ++x)
+                        pos[r++] = {cursor, axis_grid(b.latent_h, b.latent_h, b.latent_w, y),
+                                    axis_grid(b.latent_w, b.latent_h, b.latent_w, x)};
+                cursor += 1.0;
+            } else if (b.kind == Layout::RefKind::audio) {
+                if (b.ref_audio_t > 0) emit_audio(r, cursor, b.ref_audio_t, wg.front(), wg.back());
+                cursor += double(b.ref_audio_t);
+            } else {  // video or video_audio
+                std::vector<double> rhg(size_t(b.latent_h / 2)), rwg(size_t(b.latent_w / 2));
+                for (int i = 0; i < b.latent_h / 2; ++i) rhg[size_t(i)] = axis_grid(b.latent_h, b.latent_h, b.latent_w, i);
+                for (int i = 0; i < b.latent_w / 2; ++i) rwg[size_t(i)] = axis_grid(b.latent_w, b.latent_h, b.latent_w, i);
+                if (b.ref_audio_t > 0) emit_audio(r, cursor, b.ref_audio_t, rwg.front(), rwg.back());
+                emit_video(r, cursor, b.latent_t, rhg, rwg);
+                cursor += std::max(double(b.ref_audio_t), video_span_sum(b.latent_t));
+            }
         }
     }
-    for (int i = 0; i < g.audio_rows; ++i) {
-        const int c = i / g.audio_t, t = i % g.audio_t;
-        pos[r++] = {audio_origin + double(t), 0.0, c == 0 ? wg[0] : wg.back()};
-    }
-    for (int i = 0; i < g.video_rows; ++i) {
-        const int k = i / g.frame_rows, rem = i % g.frame_rows;
-        const int y = rem / (g.latent_w / 2), x = rem % (g.latent_w / 2);
-        pos[r++] = {tg[k], hg[y], wg[x]};
-    }
+
+    // Target audio and target video share the same temporal origin `cursor` (audio does not advance it).
+    if (g.audio_t > 0) emit_audio(r, cursor, g.audio_t, wg.front(), wg.back());
+    emit_video(r, cursor, g.latent_t, hg, wg);
     if (r != layout.used) fail("position row mismatch");
     return pos;
 }
@@ -532,6 +691,108 @@ std::vector<float> euler_update(const std::vector<float> &state, const std::vect
     return out;
 }
 
+std::array<int, 2> canonical_pyramid_latent_hw(int latent_h, int latent_w) {
+    if (latent_h <= 0 || latent_w <= 0) fail("pyramid noise: latent dimensions must be positive");
+    const std::string aspect = nearest_video_aspect(latent_w * 16, latent_h * 16);
+    int aw = 0, ah = 0;
+    parse_aspect_ratio(aspect, aw, ah);
+    const auto canvas = video_canvas(768, aw, ah);
+    const int canon_h = canvas[1] / 16;
+    const int canon_w = canvas[0] / 16;
+    if (latent_h >= canon_h && latent_w >= canon_w) return {latent_h, latent_w};
+    return {canon_h, canon_w};
+}
+
+std::vector<float> area_pool_variance_preserving(const std::vector<float> &src, int channels, int t,
+                                                 int src_h, int src_w, int dst_h, int dst_w) {
+    if (channels <= 0 || t <= 0 || src_h <= 0 || src_w <= 0 || dst_h <= 0 || dst_w <= 0)
+        fail("area_pool_variance_preserving: dimensions must be positive");
+    if (src.size() != size_t(channels) * t * src_h * src_w)
+        fail("area_pool_variance_preserving: input size mismatch");
+    if (src_h == dst_h && src_w == dst_w) return src;
+
+    // Separable 1D exact area-overlap kernels normalized to unit L2 norm so i.i.d. N(0,1)
+    // inputs map to exact N(0,1) marginals at every destination cell (reducing identically
+    // to area_mean * sqrt(area_ratio) for integer scale factors without variance shrinkage
+    // on fractional ratios like 48->30, 48->22, 84->54, 84->40, 84->26).
+    struct Tap1D {
+        int start = 0;
+        std::vector<double> weights;
+    };
+    auto build_taps = [](int s, int d) {
+        std::vector<Tap1D> taps(static_cast<size_t>(d));
+        const double scale = double(s) / double(d);
+        for (int i = 0; i < d; ++i) {
+            const double lo = double(i) * scale;
+            const double hi = double(i + 1) * scale;
+            const int j0 = std::max(0, int(std::floor(lo)));
+            const int j1 = std::min(s, int(std::ceil(hi)));
+            Tap1D tap;
+            tap.start = j0;
+            double norm2 = 0.0;
+            for (int j = j0; j < j1; ++j) {
+                const double ov = std::max(0.0, std::min(hi, double(j + 1)) - std::max(lo, double(j)));
+                tap.weights.push_back(ov);
+                norm2 += ov * ov;
+            }
+            const double inv_norm = norm2 > 0.0 ? 1.0 / std::sqrt(norm2) : 0.0;
+            for (double &w : tap.weights) w *= inv_norm;
+            taps[size_t(i)] = std::move(tap);
+        }
+        return taps;
+    };
+
+    const auto ytaps = build_taps(src_h, dst_h);
+    const auto xtaps = build_taps(src_w, dst_w);
+    const size_t planes = size_t(channels) * t;
+    const size_t src_plane = size_t(src_h) * src_w;
+    const size_t dst_plane = size_t(dst_h) * dst_w;
+    std::vector<float> out(planes * dst_plane);
+    std::vector<double> tmp(size_t(src_h) * dst_w);
+
+    for (size_t p = 0; p < planes; ++p) {
+        const float *sp = src.data() + p * src_plane;
+        float *dp = out.data() + p * dst_plane;
+        for (int sy = 0; sy < src_h; ++sy) {
+            const float *srow = sp + size_t(sy) * src_w;
+            double *trow = tmp.data() + size_t(sy) * dst_w;
+            for (int dx = 0; dx < dst_w; ++dx) {
+                const auto &tx = xtaps[size_t(dx)];
+                double acc = 0.0;
+                for (size_t k = 0; k < tx.weights.size(); ++k)
+                    acc += tx.weights[k] * double(srow[tx.start + int(k)]);
+                trow[dx] = acc;
+            }
+        }
+        for (int dy = 0; dy < dst_h; ++dy) {
+            const auto &ty = ytaps[size_t(dy)];
+            float *drow = dp + size_t(dy) * dst_w;
+            for (int dx = 0; dx < dst_w; ++dx) {
+                double acc = 0.0;
+                for (size_t k = 0; k < ty.weights.size(); ++k)
+                    acc += ty.weights[k] * tmp[size_t(ty.start + int(k)) * dst_w + dx];
+                drow[dx] = float(acc);
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> pyramid_video_noise(uint64_t seed, int latent_t, int latent_h, int latent_w,
+                                       int canon_h, int canon_w) {
+    if (latent_t <= 0 || latent_h <= 0 || latent_w <= 0)
+        fail("pyramid_video_noise: latent dimensions must be positive");
+    if (canon_h <= 0 || canon_w <= 0) {
+        const auto hw = canonical_pyramid_latent_hw(latent_h, latent_w);
+        canon_h = hw[0];
+        canon_w = hw[1];
+    }
+    TorchGenerator gen(seed);
+    auto raw = gen.randn(size_t(kLatentChannels) * latent_t * canon_h * canon_w);
+    if (canon_h == latent_h && canon_w == latent_w) return raw;
+    return area_pool_variance_preserving(raw, kLatentChannels, latent_t, canon_h, canon_w, latent_h, latent_w);
+}
+
 std::vector<float> denormalize_video_latent(const std::vector<float> &latent, int t, int h, int w) {
     const size_t plane = size_t(t) * h * w;
     if (latent.size() != size_t(kLatentChannels) * plane) fail("video latent denormalise shape mismatch");
@@ -583,6 +844,19 @@ std::vector<float> lerp_timestep_table(const std::vector<float> &table, const fl
     return out;
 }
 
+std::vector<float> lerp_single_timestep(const std::vector<float> &table, float timestep) {
+    if (table.size() % 8 || table.size() < 16) fail("AdaLN timestep table must be [N,8]");
+    const int n = int(table.size() / 8);
+    const float pos = std::clamp(timestep, 0.0f, 1.0f) * (n - 1);
+    const int i0 = std::min(int(std::floor(pos)), n - 2);
+    const float frac = pos - i0;
+    std::vector<float> out(8);
+    for (int j = 0; j < 8; ++j)
+        out[size_t(j)] =
+            table[size_t(i0) * 8 + j] + frac * (table[size_t(i0 + 1) * 8 + j] - table[size_t(i0) * 8 + j]);
+    return out;
+}
+
 std::vector<uint16_t> block_adaln(const std::vector<uint16_t> &adaln_w, const std::vector<uint16_t> &adaln_b,
                                   const std::vector<float> &t_emb, int blocks, int slots) {
     const size_t rows = size_t(blocks) * slots * 6 * kHidden;
@@ -599,6 +873,26 @@ std::vector<uint16_t> block_adaln(const std::vector<uint16_t> &adaln_w, const st
             out[size_t(q) * rows + r] = f32_to_bf16(acc);
         }
     return out;
+}
+
+void patch_block_adaln_slot_tag(std::vector<uint16_t> &params, const std::vector<uint16_t> &adaln_w,
+                                const std::vector<uint16_t> &adaln_b, const std::vector<float> &t_emb_8,
+                                int slot_q, int tag) {
+    const size_t rows = size_t(18) * kHidden;
+    if (params.size() != size_t(6) * 9 * kHidden || adaln_w.size() != rows * 8 || adaln_b.size() != rows ||
+        t_emb_8.size() != 8)
+        fail("patch_block_adaln_slot_tag shape mismatch");
+    if (slot_q < 0 || slot_q >= 3 || tag < 0 || tag >= 3) fail("patch_block_adaln_slot_tag index out of range");
+    for (int pp = 0; pp < 6; ++pp) {
+        const size_t src_base = (size_t(tag) * 6 + size_t(pp)) * kHidden;
+        const size_t dst_base = (size_t(pp) * 9 + size_t(slot_q) * 3 + size_t(tag)) * kHidden;
+        for (int i = 0; i < kHidden; ++i) {
+            const size_t r = src_base + size_t(i);
+            float acc = bf16_to_f32(adaln_b[r]);
+            for (int j = 0; j < 8; ++j) acc += t_emb_8[size_t(j)] * bf16_to_f32(adaln_w[r * 8 + size_t(j)]);
+            params[dst_base + size_t(i)] = f32_to_bf16(acc);
+        }
+    }
 }
 
 std::vector<uint16_t> final_adaln(const std::vector<uint16_t> &adaln_w, const std::vector<uint16_t> &adaln_b,
@@ -797,6 +1091,61 @@ SolGeometry build_sol_geometry(int T, int H, int W, int band_rows) {
         g.shifts.push_back(std::move(sh));
     }
     return g;
+}
+
+double sol_crossfade_weight(int j, int fade_frames) {
+    if (fade_frames <= 0) return 1.0;
+    const double t = (double(j) + 0.5) / double(fade_frames);
+    return 0.5 * (1.0 - std::cos(kPi * std::clamp(t, 0.0, 1.0)));
+}
+
+std::vector<SolTemporalWindow> sol_temporal_window_plan(int total_t, int window_t, int overlap_blocks) {
+    if (total_t <= 0) fail("sol_temporal_window_plan: total_t must be positive");
+    if (window_t < 12 || window_t % kSolBlock != 2)
+        fail("sol_temporal_window_plan: window_t must be >= 12 and == 2 mod 5 (e.g. 22 or 37)");
+    if (overlap_blocks < 2) fail("sol_temporal_window_plan: overlap_blocks must be >= 2");
+    const int total_frames = decoded_frame_count(total_t);
+    if (total_t <= window_t) {
+        return {SolTemporalWindow{0, total_t, 0, 0, total_frames, 0}};
+    }
+    if (total_t % kSolBlock != 2)
+        fail("sol_temporal_window_plan: total_t > window_t must satisfy total_t % 5 == 2");
+    constexpr int kBlockFrames = 4 * kSolBlock - 3;  // 17 decoded frames per full 5-latent block
+    const int total_full_blocks = (total_t - 2) / kSolBlock;
+    const int win_full_blocks = (window_t - 2) / kSolBlock;
+    if (overlap_blocks >= win_full_blocks)
+        fail("sol_temporal_window_plan: overlap_blocks must be smaller than window full blocks");
+    const int stride_blocks = win_full_blocks - overlap_blocks;
+    const int win_full_frames = win_full_blocks * kBlockFrames;
+    const int win_total_frames = decoded_frame_count(window_t);
+
+    std::vector<SolTemporalWindow> plan;
+    int prev_end_frame = 0;
+    for (int b0 = 0;;) {
+        const bool is_last = (b0 + win_full_blocks >= total_full_blocks);
+        if (is_last) b0 = total_full_blocks - win_full_blocks;
+        SolTemporalWindow w;
+        w.lat_start = b0 * kSolBlock;
+        w.lat_len = window_t;
+        w.frame_start = b0 * kBlockFrames;
+        if (plan.empty()) {
+            w.keep_local_start = 0;
+            w.fade_frames = 0;
+        } else {
+            // Blend over the final full block (17 frames) of the previous window; all earlier
+            // overlapping blocks in this window act as discarded left-context warm-up.
+            const int fade_start_abs = prev_end_frame - kBlockFrames;
+            w.keep_local_start = fade_start_abs - w.frame_start;
+            w.fade_frames = kBlockFrames;
+        }
+        w.keep_local_end = is_last ? win_total_frames : win_full_frames;
+        prev_end_frame = w.frame_start + w.keep_local_end;
+        plan.push_back(w);
+        if (is_last) break;
+        b0 += stride_blocks;
+    }
+    if (prev_end_frame != total_frames) fail("sol_temporal_window_plan: frame coverage mismatch");
+    return plan;
 }
 
 int audio_padded_steps(int audio_t) {

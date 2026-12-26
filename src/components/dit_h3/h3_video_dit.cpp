@@ -200,6 +200,13 @@ VideoDit::StreamWs &VideoDit::stream_workspace(int kv, int chunks) {
     return *stream_ws_;
 }
 
+int VideoDit::max_sequence_rows(bool lora) const {
+    if (w_.fp8) return stream_kv(lora);
+    int best = 0;
+    for (auto &k : (lora ? lora_blocks_ : blocks_)) best = std::max(best, k.padded);
+    return best;
+}
+
 int VideoDit::pick_padded(int used, bool lora) const {
     if (w_.fp8) {  // the stream kernels take any length: the buffers are just rounded up to whole chunks
         const int padded = (used + kStreamTile - 1) / kStreamTile * kStreamTile;
@@ -230,6 +237,26 @@ int VideoDit::max_text_rows(const vhost::Geometry &g, const std::vector<std::arr
     for (auto &k : (lora ? lora_blocks_ : blocks_)) best = std::max(best, k.padded - target);
     return best;
 }
+
+int VideoDit::max_text_rows(const vhost::Geometry &g, const std::vector<vhost::RefBlockSpec> &ref_blocks,
+                            bool lora) const {
+    int reference_rows = 0;
+    for (const auto &spec : ref_blocks) {
+        if (spec.kind == vhost::Layout::RefKind::image)
+            reference_rows += (spec.latent_h / 2) * (spec.latent_w / 2);
+        else if (spec.kind == vhost::Layout::RefKind::audio)
+            reference_rows += 2 * spec.ref_audio_t;
+        else
+            reference_rows += 2 * spec.ref_audio_t + spec.latent_t * (spec.latent_h / 2) * (spec.latent_w / 2);
+    }
+    const int target = reference_rows + g.audio_rows + g.video_rows;
+    if (w_.fp8) return std::max(0, stream_kv(lora) - target);
+    int best = 0;
+    for (auto &k : (lora ? lora_blocks_ : blocks_)) best = std::max(best, k.padded - target);
+    return best;
+}
+
+int VideoDit::max_refiner_rows() const { return refiners_.empty() ? 0 : refiners_.back().rows; }
 
 VideoDit::Kernel &VideoDit::block_kernel(int padded, int used, bool lora) {
     // a runtime-sequence kernel is only valid for padded - granule < used <= padded
@@ -318,7 +345,41 @@ VideoDit::Refiner &VideoDit::refiner_workspace(int rows) {
     return *slot;
 }
 
-void VideoDit::refine_text(const std::vector<uint16_t> &text_hidden, int text_rows, std::vector<uint16_t> &out) {
+struct VideoDit::LoraLayerBuf {
+    DeviceBuffer buf;
+    std::array<Buf, 8> ab;
+};
+
+const std::array<Buf, 8> &VideoDit::upload_lora_layer(const VideoLoraSet &set, int layer) {
+    if (!lora_layer_buf_) {
+        auto lb = std::make_unique<LoraLayerBuf>();
+        size_t total = 0;
+        std::array<size_t, 8> sz{}, off{};
+        for (int i = 0; i < 8; ++i) {
+            sz[size_t(i)] = video_lora_slot_bytes(i);
+            off[size_t(i)] = total;
+            total += (sz[size_t(i)] + 255) / 256 * 256;
+        }
+        lb->buf = DeviceBuffer(total, "video-lora-layer");
+        for (int i = 0; i < 8; ++i) lb->ab[size_t(i)] = lb->buf.buf().view(off[size_t(i)], sz[size_t(i)]);
+        lora_layer_buf_ = std::move(lb);
+    }
+    if (layer >= 0 && layer < int(set.block_active.size()) && set.block_active[size_t(layer)]) {
+        const auto &host_ab = set.block_ab[size_t(layer)];
+        for (int i = 0; i < 8; ++i) {
+            const size_t nbytes = host_ab[size_t(i)].size() * 2;
+            if (nbytes != lora_layer_buf_->ab[size_t(i)].size)
+                fail("video LoRA layer tensor size mismatch on slot " + std::to_string(i));
+            lora_layer_buf_->ab[size_t(i)].upload(host_ab[size_t(i)].data(), nbytes);
+        }
+    } else {
+        lora_layer_buf_->buf.buf().fill_zero();
+    }
+    return lora_layer_buf_->ab;
+}
+
+void VideoDit::refine_text(const std::vector<uint16_t> &text_hidden, int text_rows, std::vector<uint16_t> &out,
+                           const VideoLoraSet *lora_set) {
     if (text_rows <= 0 || int(text_hidden.size()) != text_rows * kDitTextDim) fail("video text hidden shape mismatch");
     int rows = 0;
     for (auto &k : refiners_)
@@ -340,18 +401,29 @@ void VideoDit::refine_text(const std::vector<uint16_t> &text_hidden, int text_ro
     r.x[0].buf().upload(proj.data(), proj.size() * 2);
     int32_t bounds[3] = {0, text_rows, rows};
     r.bounds.buf().upload(bounds, sizeof(bounds));
+    std::unique_ptr<TensorBank> lora_tr_bank;
+    if (lora_set && lora_set->has_refiner && !lora_set->refiner_weights.empty()) {
+        lora_tr_bank = std::make_unique<TensorBank>("video-lora-refiner");
+        for (const auto &kv : lora_set->refiner_weights)
+            lora_tr_bank->add(kv.first, kv.second.data(), kv.second.size() * 2);
+        lora_tr_bank->materialize();
+    }
+    auto tr_w = [&](const std::string &name) -> Buf {
+        if (lora_tr_bank && lora_set->refiner_weights.count(name)) return lora_tr_bank->get(name);
+        return w_.shared->get(name);
+    };
     Buf cur = r.x[0], tgt = r.x[1];
     for (int layer = 0; layer < 2; ++layer) {
         const std::string p = "tr." + std::to_string(layer) + ".";
         Bindings in = {{"x", cur},
                        {"norm1_weight", w_.shared->get(p + "norm1.weight")},
                        {"norm2_weight", w_.shared->get(p + "norm2.weight")},
-                       {"qkv_weight", w_.shared->get(p + "attn.qkv_proj")},
+                       {"qkv_weight", tr_w(p + "attn.qkv_proj")},
                        {"q_norm_weight", w_.shared->get(p + "attn.q_norm.weight")},
                        {"k_norm_weight", w_.shared->get(p + "attn.k_norm.weight")},
-                       {"out_weight", w_.shared->get(p + "attn.out_proj")},
-                       {"fc1_weight", w_.shared->get(p + "mlp.fc1")},
-                       {"fc2_weight", w_.shared->get(p + "mlp.fc2")},
+                       {"out_weight", tr_w(p + "attn.out_proj")},
+                       {"fc1_weight", tr_w(p + "mlp.fc1")},
+                       {"fc2_weight", tr_w(p + "mlp.fc2")},
                        {"k_workspace", r.k_ws},
                        {"v_workspace", r.v_ws},
                        {"attention_workspace", r.attn_ws},
@@ -436,20 +508,59 @@ VideoDitResult VideoDit::run(const std::vector<uint16_t> &text_hidden, int text_
                              std::vector<float> &audio_rows, int steps, bool lora, Timing &timing,
                              Progress *progress, const char *stage,
                              const std::vector<uint16_t> *refined_override,
-                             const std::vector<int> *keyframe_indices) {
-    if (steps != 4 && steps != 8) fail("video DiT accepts 4 or 8 steps");
+                             const std::vector<int> *keyframe_indices,
+                             int stop_step,
+                             const VideoLoraSet *lora_set) {
     auto layout = reference_latent_hw.empty()
                       ? vhost::packed_layout(g, text_rows, cond_frames, text_tags.empty() ? nullptr : &text_tags,
                                              keyframe_indices)
                       : vhost::packed_layout(g, text_rows, reference_latent_hw,
                                              text_tags.empty() ? nullptr : &text_tags);
-    const int padded = pick_padded(layout.used, lora);
-    AXD_LOG("video sequence: %d rows (text %d, video %d, audio %d), buffers %d", layout.used, layout.text_len,
-            layout.g.video_rows, layout.g.audio_rows, padded);
+    const std::vector<float> empty_audio_cond;
+    return run_layout(text_hidden, layout, cond_rows, empty_audio_cond, video_rows, audio_rows, steps, lora, timing,
+                      progress, stage, refined_override, stop_step, lora_set);
+}
+
+VideoDitResult VideoDit::run_ref(const std::vector<uint16_t> &text_hidden, int text_rows, const vhost::Geometry &g,
+                                 const std::vector<vhost::RefBlockSpec> &ref_blocks,
+                                 const std::vector<int32_t> &text_tags,
+                                 const std::vector<float> &cond_video_rows,
+                                 const std::vector<float> &cond_audio_rows,
+                                 std::vector<float> &video_rows,
+                                 std::vector<float> &audio_rows, int steps, bool lora, Timing &timing,
+                                 Progress *progress, const char *stage,
+                                 const std::vector<uint16_t> *refined_override,
+                                 int stop_step,
+                                 const VideoLoraSet *lora_set) {
+    auto layout = vhost::packed_layout(g, text_rows, ref_blocks, text_tags.empty() ? nullptr : &text_tags);
+    return run_layout(text_hidden, layout, cond_video_rows, cond_audio_rows, video_rows, audio_rows, steps, lora,
+                      timing, progress, stage, refined_override, stop_step, lora_set);
+}
+
+VideoDitResult VideoDit::run_layout(const std::vector<uint16_t> &text_hidden, const vhost::Layout &layout,
+                                    const std::vector<float> &cond_video_rows,
+                                    const std::vector<float> &cond_audio_rows,
+                                    std::vector<float> &video_rows, std::vector<float> &audio_rows, int steps,
+                                    bool lora, Timing &timing, Progress *progress, const char *stage,
+                                    const std::vector<uint16_t> *refined_override, int stop_step,
+                                    const VideoLoraSet *lora_set) {
+    if (steps < 1 || steps > 50) fail("video DiT steps must be between 1 and 50");
+    if (stop_step < 0 || stop_step > steps) fail("stop_step must be between 0 and steps");
+    const bool active_lora = lora || (lora_set && lora_set->has_blocks);
+    const int eff_steps = (stop_step > 0 && stop_step < steps) ? stop_step : steps;
+    const auto &g = layout.g;
+    const int text_rows = layout.text_len;
+    const int padded = pick_padded(layout.used, active_lora);
+    AXD_LOG("video sequence: %d rows (text %d, cond %d [vis %d, aud %d], audio %d, video %d), buffers %d",
+            layout.used, layout.text_len, layout.cond_rows, layout.cond_video_rows, layout.cond_audio_rows,
+            layout.g.audio_rows, layout.g.video_rows, padded);
     if (!padded) fail("no video DiT runtime tier accepts used=" + std::to_string(layout.used));
     if (int(video_rows.size()) != g.video_rows * kPatchDim) fail("video noise row count mismatch");
     if (int(audio_rows.size()) != g.audio_rows * vhost::kAudioPatchDim) fail("audio noise row count mismatch");
-    if (layout.cond_rows && int(cond_rows.size()) != layout.cond_rows * kPatchDim) fail("condition row count mismatch");
+    if (layout.cond_video_rows && int(cond_video_rows.size()) != layout.cond_video_rows * kPatchDim)
+        fail("visual condition row count mismatch");
+    if (layout.cond_audio_rows && int(cond_audio_rows.size()) != layout.cond_audio_rows * vhost::kAudioPatchDim)
+        fail("audio condition row count mismatch");
     const auto sv = vhost::time_shift_sigmas(steps, 12.0f);
     const auto sa = vhost::time_shift_sigmas(steps, 3.0f);
     if (int(sv.size()) != steps + 1 || int(sa.size()) != steps + 1) fail("sigma schedule mismatch");
@@ -460,7 +571,7 @@ VideoDitResult VideoDit::run(const std::vector<uint16_t> &text_hidden, int text_
         refined = *refined_override;
         if (int(refined.size()) != text_rows * kDitHidden) fail("precomputed refined text row count mismatch");
     } else {
-        refine_text(text_hidden, text_rows, refined);
+        refine_text(text_hidden, text_rows, refined, lora_set);
     }
     auto &s = shape(padded);
     auto pos = vhost::packed_positions(layout);
@@ -505,6 +616,7 @@ VideoDitResult VideoDit::run(const std::vector<uint16_t> &text_hidden, int text_
     VideoDitResult result;
     result.used = layout.used;
     result.padded = padded;
+    result.executed_steps = eff_steps;
     // low memory: read ahead through all the steps, so block 0 of the next step loads during the host work
     // between two steps
     struct StreamPass {
@@ -513,23 +625,25 @@ VideoDitResult VideoDit::run(const std::vector<uint16_t> &text_hidden, int text_
             if (s) s->finish();
         }
     } stream_pass{w_.stream.get()};
-    if (w_.stream) w_.stream->start(steps);
-    for (int i = 0; i < steps; ++i) {
+    if (w_.stream) w_.stream->start(eff_steps);
+    for (int i = 0; i < eff_steps; ++i) {
         if (progress && progress->cancel) throw Cancelled();
         double begin = now_s();
         std::vector<float> vv, av;
         VideoDitStepDebug dbg;
-        run_step(i, layout, padded, refined, video_rows, audio_rows, cond_rows, sv[i], sa[i], lora, timing, vv, av,
-                 debug_dump_dir().empty() ? nullptr : &dbg);
-        auto next_v = vhost::euler_update(video_rows, vv, sv[i], sv[i + 1]);
-        auto next_a = vhost::euler_update(audio_rows, av, sa[i], sa[i + 1]);
+        run_step(i, layout, padded, refined, video_rows, audio_rows, cond_video_rows, cond_audio_rows, sv[i], sa[i],
+                 active_lora, lora_set, timing, progress, vv, av, debug_dump_dir().empty() ? nullptr : &dbg);
+        const float next_sv = (i + 1 == eff_steps) ? 0.0f : sv[i + 1];
+        const float next_sa = (i + 1 == eff_steps) ? 0.0f : sa[i + 1];
+        auto next_v = vhost::euler_update(video_rows, vv, sv[i], next_sv);
+        auto next_a = vhost::euler_update(audio_rows, av, sa[i], next_sa);
         video_rows.swap(next_v);
         audio_rows.swap(next_a);
         if (!debug_dump_dir().empty())
             write_step_dump(i, layout, padded, dbg, video_rows, audio_rows, sv[i], sa[i]);
         timing.step_seconds.push_back(now_s() - begin);
-        AXD_LOG("video step %d/%d: %.2f s", i + 1, steps, timing.step_seconds.back());
-        if (progress) (*progress)(stage, i + 1, steps);
+        AXD_LOG("video step %d/%d: %.2f s", i + 1, eff_steps, timing.step_seconds.back());
+        if (progress) (*progress)(stage, i + 1, eff_steps);
     }
     timing.steps = now_s() - t0 - timing.prepare;
     result.video_rows = std::move(video_rows);
@@ -537,16 +651,225 @@ VideoDitResult VideoDit::run(const std::vector<uint16_t> &text_hidden, int text_
     return result;
 }
 
-std::vector<uint16_t> VideoDit::refine_text_rows(const std::vector<uint16_t> &text_hidden, int text_rows) {
+VideoDitBatchResult VideoDit::run_batch(const std::vector<uint16_t> &text_hidden, int text_rows,
+                                        const vhost::Geometry &g, int cond_frames,
+                                        const std::vector<std::array<int, 2>> &reference_latent_hw,
+                                        const std::vector<int32_t> &text_tags,
+                                        const std::vector<std::vector<float>> &cond_rows_batch,
+                                        std::vector<std::vector<float>> &video_rows_batch,
+                                        std::vector<std::vector<float>> &audio_rows_batch,
+                                        int steps, bool lora, Timing &timing,
+                                        Progress *progress, const char *stage,
+                                        const std::vector<uint16_t> *refined_override,
+                                        const std::vector<int> *keyframe_indices,
+                                        int stop_step,
+                                        const VideoLoraSet *lora_set) {
+    auto layout = reference_latent_hw.empty()
+                      ? vhost::packed_layout(g, text_rows, cond_frames, text_tags.empty() ? nullptr : &text_tags,
+                                             keyframe_indices)
+                      : vhost::packed_layout(g, text_rows, reference_latent_hw,
+                                             text_tags.empty() ? nullptr : &text_tags);
+    const std::vector<std::vector<float>> empty_audio_batch;
+    return run_batch_layout(text_hidden, layout, cond_rows_batch, empty_audio_batch, video_rows_batch,
+                            audio_rows_batch, steps, lora, timing, progress, stage, refined_override, stop_step,
+                            lora_set);
+}
+
+VideoDitBatchResult VideoDit::run_batch_ref(const std::vector<uint16_t> &text_hidden, int text_rows,
+                                            const vhost::Geometry &g,
+                                            const std::vector<vhost::RefBlockSpec> &ref_blocks,
+                                            const std::vector<int32_t> &text_tags,
+                                            const std::vector<std::vector<float>> &cond_video_rows_batch,
+                                            const std::vector<std::vector<float>> &cond_audio_rows_batch,
+                                            std::vector<std::vector<float>> &video_rows_batch,
+                                            std::vector<std::vector<float>> &audio_rows_batch,
+                                            int steps, bool lora, Timing &timing,
+                                            Progress *progress, const char *stage,
+                                            const std::vector<uint16_t> *refined_override,
+                                            int stop_step,
+                                            const VideoLoraSet *lora_set) {
+    auto layout = vhost::packed_layout(g, text_rows, ref_blocks, text_tags.empty() ? nullptr : &text_tags);
+    return run_batch_layout(text_hidden, layout, cond_video_rows_batch, cond_audio_rows_batch, video_rows_batch,
+                            audio_rows_batch, steps, lora, timing, progress, stage, refined_override, stop_step,
+                            lora_set);
+}
+
+VideoDitBatchResult VideoDit::run_batch_layout(const std::vector<uint16_t> &text_hidden, const vhost::Layout &layout,
+                                               const std::vector<std::vector<float>> &cond_video_rows_batch,
+                                               const std::vector<std::vector<float>> &cond_audio_rows_batch,
+                                               std::vector<std::vector<float>> &video_rows_batch,
+                                               std::vector<std::vector<float>> &audio_rows_batch,
+                                               int steps, bool lora, Timing &timing,
+                                               Progress *progress, const char *stage,
+                                               const std::vector<uint16_t> *refined_override,
+                                               int stop_step,
+                                               const VideoLoraSet *lora_set) {
+    if (steps < 1 || steps > 50) fail("video DiT steps must be between 1 and 50");
+    if (stop_step < 0 || stop_step > steps) fail("stop_step must be between 0 and steps");
+    const bool active_lora = lora || (lora_set && lora_set->has_blocks);
+    const int K = int(video_rows_batch.size());
+    if (K < 1 || K > 8) fail("video DiT batch size must be between 1 and 8");
+    if (int(audio_rows_batch.size()) != K) fail("video DiT batch audio size mismatch");
+    const int eff_steps = (stop_step > 0 && stop_step < steps) ? stop_step : steps;
+    const auto &g = layout.g;
+    const int text_rows = layout.text_len;
+    const int padded = pick_padded(layout.used, active_lora);
+    AXD_LOG("video batch (K=%d): %d rows (text %d, cond %d, audio %d, video %d), buffers %d, steps %d/%d", K,
+            layout.used, layout.text_len, layout.cond_rows, layout.g.audio_rows, layout.g.video_rows, padded,
+            eff_steps, steps);
+    if (!padded) fail("no video DiT runtime tier accepts used=" + std::to_string(layout.used));
+    if (layout.cond_video_rows && int(cond_video_rows_batch.size()) != K)
+        fail("video DiT batch visual condition size mismatch");
+    if (layout.cond_audio_rows && int(cond_audio_rows_batch.size()) != K)
+        fail("video DiT batch audio condition size mismatch");
+    for (int k = 0; k < K; ++k) {
+        if (int(video_rows_batch[size_t(k)].size()) != g.video_rows * kPatchDim)
+            fail("video noise row count mismatch");
+        if (int(audio_rows_batch[size_t(k)].size()) != g.audio_rows * vhost::kAudioPatchDim)
+            fail("audio noise row count mismatch");
+        if (layout.cond_video_rows && int(cond_video_rows_batch[size_t(k)].size()) != layout.cond_video_rows * kPatchDim)
+            fail("visual condition row count mismatch");
+        if (layout.cond_audio_rows &&
+            int(cond_audio_rows_batch[size_t(k)].size()) != layout.cond_audio_rows * vhost::kAudioPatchDim)
+            fail("audio condition row count mismatch");
+    }
+    const auto sv = vhost::time_shift_sigmas(steps, 12.0f);
+    const auto sa = vhost::time_shift_sigmas(steps, 3.0f);
+    if (int(sv.size()) != steps + 1 || int(sa.size()) != steps + 1) fail("sigma schedule mismatch");
+
+    double t0 = now_s();
+    std::vector<uint16_t> refined;
+    if (refined_override) {
+        refined = *refined_override;
+        if (int(refined.size()) != text_rows * kDitHidden) fail("precomputed refined text row count mismatch");
+    } else {
+        refine_text(text_hidden, text_rows, refined, lora_set);
+    }
+    auto &s = shape(padded);
+    auto pos = vhost::packed_positions(layout);
+    auto rope = vhost::rope_cache(pos, padded, w_.rope_inv_freq);
+    s.rope.buf().upload(rope.data(), rope.size() * 2);
+    int32_t bounds[3] = {0, layout.used, padded};
+    s.bounds.buf().upload(bounds, sizeof(bounds));
+    // Allocate K - 1 temporary ping-pong state buffers (total K + 1 with s.x[0..1]), released immediately on exit
+    // before VAE decoding starts so extra CMM does not overlap with decoder allocations.
+    std::vector<DeviceBuffer> extra_x;
+    if (K > 1) {
+        extra_x.reserve(size_t(K - 1));
+        const size_t xbytes = size_t(padded) * kDitHidden * 2;
+        for (int k = 1; k < K; ++k)
+            extra_x.emplace_back(xbytes, "video-x-batch-" + std::to_string(k));
+    }
+    timing.prepare = now_s() - t0;
+
+    VideoDitBatchResult result;
+    result.used = layout.used;
+    result.padded = padded;
+    result.executed_steps = eff_steps;
+
+    struct StreamPass {
+        LayerStreamer *s;
+        ~StreamPass() {
+            if (s) s->finish();
+        }
+    } stream_pass{w_.stream.get()};
+    if (w_.stream) w_.stream->start(eff_steps);
+
+    for (int i = 0; i < eff_steps; ++i) {
+        if (progress && progress->cancel) throw Cancelled();
+        double begin = now_s();
+        std::vector<std::vector<float>> vvs, avs;
+        run_step_batch(i, layout, padded, refined, video_rows_batch, audio_rows_batch, cond_video_rows_batch,
+                       cond_audio_rows_batch, extra_x, sv[i], sa[i], active_lora, lora_set, progress, vvs, avs);
+        const float next_sv = (i + 1 == eff_steps) ? 0.0f : sv[i + 1];
+        const float next_sa = (i + 1 == eff_steps) ? 0.0f : sa[i + 1];
+        for (int k = 0; k < K; ++k) {
+            auto next_v = vhost::euler_update(video_rows_batch[size_t(k)], vvs[size_t(k)], sv[i], next_sv);
+            auto next_a = vhost::euler_update(audio_rows_batch[size_t(k)], avs[size_t(k)], sa[i], next_sa);
+            video_rows_batch[size_t(k)].swap(next_v);
+            audio_rows_batch[size_t(k)].swap(next_a);
+        }
+        timing.step_seconds.push_back(now_s() - begin);
+        AXD_LOG("video batch (K=%d) step %d/%d: %.2f s", K, i + 1, eff_steps, timing.step_seconds.back());
+        if (progress) (*progress)(stage, i + 1, eff_steps);
+    }
+    timing.steps = now_s() - t0 - timing.prepare;
+    result.video_rows = std::move(video_rows_batch);
+    result.audio_rows = std::move(audio_rows_batch);
+    return result;
+}
+
+std::vector<uint16_t> VideoDit::refine_text_rows(const std::vector<uint16_t> &text_hidden, int text_rows,
+                                                 const VideoLoraSet *lora_set) {
     std::vector<uint16_t> out;
-    refine_text(text_hidden, text_rows, out);
+    refine_text(text_hidden, text_rows, out, lora_set);
     return out;
+}
+
+void VideoDit::pack_hidden_host(const vhost::Layout &layout, int padded, const std::vector<uint16_t> &refined,
+                                const std::vector<float> &video_rows, const std::vector<float> &audio_rows,
+                                const std::vector<float> &cond_video_rows, const std::vector<float> &cond_audio_rows,
+                                std::vector<uint16_t> &packed) const {
+    packed.assign(size_t(padded) * kDitHidden, 0);
+    if (int(refined.size()) != layout.text_len * kDitHidden) fail("refined text row count mismatch");
+    std::copy(refined.begin(), refined.end(), packed.begin());
+    int cursor = layout.text_len;
+    if (layout.cond_blocks.empty()) {
+        if (layout.cond_video_rows) {
+            if (int(cond_video_rows.size()) != layout.cond_video_rows * kPatchDim)
+                fail("keyframe projection row count mismatch");
+            auto p = vhost::linear_bf16(cond_video_rows, kPatchDim, w_.video_w, w_.video_b, kDitHidden);
+            std::copy(p.begin(), p.end(), packed.begin() + size_t(cursor) * kDitHidden);
+            cursor += layout.cond_video_rows;
+        }
+    } else {
+        std::vector<uint16_t> cond_v_emb, cond_a_emb;
+        if (layout.cond_video_rows) {
+            if (int(cond_video_rows.size()) != layout.cond_video_rows * kPatchDim)
+                fail("visual reference projection row count mismatch");
+            cond_v_emb = vhost::linear_bf16(cond_video_rows, kPatchDim, w_.video_w, w_.video_b, kDitHidden);
+        }
+        if (layout.cond_audio_rows) {
+            if (int(cond_audio_rows.size()) != layout.cond_audio_rows * vhost::kAudioPatchDim)
+                fail("audio reference projection row count mismatch");
+            cond_a_emb = vhost::linear_bf16(cond_audio_rows, vhost::kAudioPatchDim, w_.audio_w, w_.audio_b, kDitHidden);
+        }
+        size_t voff = 0, aoff = 0;
+        for (const auto &b : layout.cond_blocks) {
+            if (b.audio_rows > 0) {
+                const size_t n = size_t(b.audio_rows) * kDitHidden;
+                std::copy_n(cond_a_emb.begin() + std::ptrdiff_t(aoff), n, packed.begin() + size_t(cursor) * kDitHidden);
+                aoff += n;
+                cursor += b.audio_rows;
+            }
+            if (b.rows > 0) {
+                const size_t n = size_t(b.rows) * kDitHidden;
+                std::copy_n(cond_v_emb.begin() + std::ptrdiff_t(voff), n, packed.begin() + size_t(cursor) * kDitHidden);
+                voff += n;
+                cursor += b.rows;
+            }
+        }
+    }
+    if (cursor != layout.text_len + layout.cond_rows) fail("packed condition cursor mismatch");
+    {
+        if (int(audio_rows.size()) != layout.g.audio_rows * vhost::kAudioPatchDim)
+            fail("audio projection row count mismatch");
+        auto p = vhost::linear_bf16(audio_rows, vhost::kAudioPatchDim, w_.audio_w, w_.audio_b, kDitHidden);
+        std::copy(p.begin(), p.end(), packed.begin() + size_t(cursor) * kDitHidden);
+    }
+    cursor += layout.g.audio_rows;
+    {
+        if (int(video_rows.size()) != layout.g.video_rows * kPatchDim) fail("video projection row count mismatch");
+        auto p = vhost::linear_bf16(video_rows, kPatchDim, w_.video_w, w_.video_b, kDitHidden);
+        std::copy(p.begin(), p.end(), packed.begin() + size_t(cursor) * kDitHidden);
+    }
 }
 
 void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const std::vector<uint16_t> &refined,
                         const std::vector<float> &video_rows, const std::vector<float> &audio_rows,
-                        const std::vector<float> &cond_rows, float sigma_video, float sigma_audio, bool lora,
-                        Timing &timing,
+                        const std::vector<float> &cond_video_rows, const std::vector<float> &cond_audio_rows,
+                        float sigma_video, float sigma_audio, bool lora,
+                        const VideoLoraSet *lora_set, Timing &timing, Progress *progress,
                         std::vector<float> &video_velocity, std::vector<float> &audio_velocity,
                         VideoDitStepDebug *debug) {
     const double t_step = now_s();
@@ -562,29 +885,8 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
     // Build the packed BF16 row tensor on the host.  Text rows are copied
     // verbatim from the token refiner; media and condition rows use the same
     // host projections documented in DESIGN.md section 7.1.
-    const size_t row = size_t(kDitHidden) * 2;
-    std::vector<uint16_t> packed(size_t(padded) * kDitHidden, 0);
-    if (int(refined.size()) != layout.text_len * kDitHidden) fail("refined text row count mismatch");
-    std::copy(refined.begin(), refined.end(), packed.begin());
-    int cursor = layout.text_len;
-    if (layout.cond_rows) {
-        if (int(cond_rows.size()) != layout.cond_rows * kPatchDim) fail("keyframe projection row count mismatch");
-        auto p = vhost::linear_bf16(cond_rows, kPatchDim, w_.video_w, w_.video_b, kDitHidden);
-        std::copy(p.begin(), p.end(), packed.begin() + size_t(cursor) * kDitHidden);
-    }
-    cursor += layout.cond_rows;
-    {
-        if (int(audio_rows.size()) != layout.g.audio_rows * vhost::kAudioPatchDim)
-            fail("audio projection row count mismatch");
-        auto p = vhost::linear_bf16(audio_rows, vhost::kAudioPatchDim, w_.audio_w, w_.audio_b, kDitHidden);
-        std::copy(p.begin(), p.end(), packed.begin() + size_t(cursor) * kDitHidden);
-    }
-    cursor += layout.g.audio_rows;
-    {
-        if (int(video_rows.size()) != layout.g.video_rows * kPatchDim) fail("video projection row count mismatch");
-        auto p = vhost::linear_bf16(video_rows, kPatchDim, w_.video_w, w_.video_b, kDitHidden);
-        std::copy(p.begin(), p.end(), packed.begin() + size_t(cursor) * kDitHidden);
-    }
+    std::vector<uint16_t> packed;
+    pack_hidden_host(layout, padded, refined, video_rows, audio_rows, cond_video_rows, cond_audio_rows, packed);
     const std::string load = debug_load_path("packed_hidden");
     if (!load.empty()) {
         SafeTensors st(load);
@@ -615,20 +917,167 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
         debug->token_tags.assign(padded, 0);
         for (int i = 0; i < layout.text_len; ++i)
             debug->token_tags[i] = uint8_t(layout.text_tags.empty() ? 1 : layout.text_tags[i]);
-        for (int i = layout.text_len; i < layout.text_len + layout.cond_rows; ++i) debug->token_tags[i] = 0;
-        for (int i = layout.text_len + layout.cond_rows;
-             i < layout.text_len + layout.cond_rows + layout.g.audio_rows; ++i)
-            debug->token_tags[i] = 2;
-        for (int i = layout.text_len + layout.cond_rows + layout.g.audio_rows; i < layout.used; ++i)
-            debug->token_tags[i] = 0;
+        int cr = layout.text_len;
+        if (layout.cond_blocks.empty()) {
+            for (int i = 0; i < layout.cond_rows; ++i) debug->token_tags[cr++] = 0;
+        } else {
+            for (const auto &b : layout.cond_blocks) {
+                for (int i = 0; i < b.audio_rows; ++i) debug->token_tags[cr++] = 2;
+                for (int i = 0; i < b.rows; ++i) debug->token_tags[cr++] = 0;
+            }
+        }
+        for (int i = 0; i < layout.g.audio_rows; ++i) debug->token_tags[cr++] = 2;
+        for (int i = 0; i < layout.g.video_rows; ++i) debug->token_tags[cr++] = 0;
         for (int i = layout.used; i < padded; ++i) debug->token_tags[i] = uint8_t(-1);
     }
 
     const double t_blocks = now_s();
     AXD_LOG("video step %d host prepare: %.2f s", step + 1, t_blocks - t_step);
-    Buf cur = s.x[0], next = s.x[1];
-    if (w_.fp8) cur = run_blocks_stream(s, layout, padded, t_emb, lora, debug);
-    for (int layer = 0; layer < (w_.fp8 ? 0 : kDitLayers); ++layer) {
+    std::vector<Buf> cur = {s.x[0]};
+    Buf scratch = s.x[1];
+    if (w_.fp8) run_blocks_stream_batch(s, cur, scratch, layout, padded, t_emb, si, lora, lora_set, progress, debug);
+    else run_blocks_resident_batch(s, cur, scratch, layout, padded, t_emb, si, lora, lora_set, progress, debug);
+    timing.decode_head += 0;
+
+    AXD_LOG("video step %d blocks: %.2f s (%.3f s/block)", step + 1, now_s() - t_blocks,
+            (now_s() - t_blocks) / kDitLayers);
+    if (w_.stream)
+        AXD_LOG("video step %d block stream: %zu layers read so far, waited %.2f s for weights, read time %.2f s",
+                step + 1, w_.stream->layers_read(), w_.stream->wait_seconds(), w_.stream->io_seconds());
+    const auto &fin_aw = (lora_set && lora_set->has_adaln && !lora_set->final_adaln_w.empty())
+                             ? lora_set->final_adaln_w
+                             : w_.final_adaln_w;
+    const auto &fin_ab = (lora_set && lora_set->has_adaln && !lora_set->final_adaln_b.empty())
+                             ? lora_set->final_adaln_b
+                             : w_.final_adaln_b;
+    const auto fad = vhost::final_adaln(fin_aw, fin_ab, t_emb);
+    if (debug) debug->final_adaln = fad;
+    s.final_shift.buf().upload(fad.data(), size_t(3) * kDitHidden * 2);
+    s.final_scale.buf().upload(fad.data() + size_t(3) * kDitHidden, size_t(3) * kDitHidden * 2);
+    if (w_.fp8) run_final_stream(s, cur[0], padded);
+    else run_final_resident(s, cur[0], padded);
+
+    const int audio_start = layout.text_len + layout.cond_rows;
+    const int video_start = audio_start + layout.g.audio_rows;
+    const size_t vn = size_t(layout.g.video_rows) * kPatchDim;
+    const size_t an = size_t(layout.g.audio_rows) * vhost::kAudioPatchDim;
+    std::vector<uint16_t> vb, ab;
+    if (debug) {
+        vb.resize(size_t(padded) * kPatchDim);
+        ab.resize(size_t(padded) * vhost::kAudioPatchDim);
+        s.video.buf().download(vb.data(), vb.size() * 2);
+        s.audio.buf().download(ab.data(), ab.size() * 2);
+        debug->final_video = std::move(vb);
+        debug->final_audio = std::move(ab);
+    } else {
+        vb.resize(vn);
+        ab.resize(an);
+        s.video.buf().download(vb.data(), vn * 2, size_t(video_start) * kPatchDim * 2);
+        s.audio.buf().download(ab.data(), an * 2, size_t(audio_start) * vhost::kAudioPatchDim * 2);
+    }
+    const uint16_t *vb_data =
+        (debug ? debug->final_video.data() : vb.data()) + (debug ? size_t(video_start) * kPatchDim : 0);
+    const uint16_t *ab_data =
+        (debug ? debug->final_audio.data() : ab.data()) + (debug ? size_t(audio_start) * vhost::kAudioPatchDim : 0);
+    video_velocity.resize(vn);
+    audio_velocity.resize(an);
+    for (size_t i = 0; i < vn; ++i) video_velocity[i] = bf16_to_f32(vb_data[i]);
+    for (size_t i = 0; i < an; ++i) audio_velocity[i] = bf16_to_f32(ab_data[i]);
+}
+
+void VideoDit::run_step_batch(int step, const vhost::Layout &layout, int padded,
+                              const std::vector<uint16_t> &refined,
+                              const std::vector<std::vector<float>> &video_rows_batch,
+                              const std::vector<std::vector<float>> &audio_rows_batch,
+                              const std::vector<std::vector<float>> &cond_video_rows_batch,
+                              const std::vector<std::vector<float>> &cond_audio_rows_batch,
+                              const std::vector<DeviceBuffer> &extra_x,
+                              float sigma_video, float sigma_audio, bool lora, const VideoLoraSet *lora_set,
+                              Progress *progress,
+                              std::vector<std::vector<float>> &video_velocities,
+                              std::vector<std::vector<float>> &audio_velocities) {
+    const int K = int(video_rows_batch.size());
+    const double t_step = now_s();
+    auto &s = shape(padded);
+    const auto si = vhost::step_indices(layout, padded, sigma_video, sigma_audio);
+    s.combined.buf().upload(si.combined.data(), si.combined.size() * 4);
+    s.inverse.buf().upload(si.inverse.data(), si.inverse.size() * 4);
+
+    const auto t_emb = vhost::lerp_timestep_table(w_.t_table, si.timesteps, 3);
+    const auto adaln_in = to_bf16(t_emb);
+    s.adaln_input.buf().upload(adaln_in.data(), adaln_in.size() * 2);
+
+    int32_t bounds[3] = {0, layout.used, padded};
+    s.bounds.buf().upload(bounds, sizeof(bounds));
+
+    std::vector<Buf> cur(static_cast<size_t>(K));
+    cur[0] = s.x[0];
+    for (int k = 1; k < K; ++k) cur[size_t(k)] = extra_x[size_t(k - 1)];
+    Buf scratch = s.x[1];
+
+    const std::vector<float> empty_cond;
+    std::vector<uint16_t> packed;
+    for (int k = 0; k < K; ++k) {
+        const auto &cv = layout.cond_video_rows ? cond_video_rows_batch[size_t(k)] : empty_cond;
+        const auto &ca = layout.cond_audio_rows ? cond_audio_rows_batch[size_t(k)] : empty_cond;
+        pack_hidden_host(layout, padded, refined, video_rows_batch[size_t(k)], audio_rows_batch[size_t(k)], cv, ca,
+                         packed);
+        cur[size_t(k)].upload(packed.data(), packed.size() * 2);
+    }
+
+    const double t_blocks = now_s();
+    AXD_LOG("video batch (K=%d) step %d host prepare: %.2f s", K, step + 1, t_blocks - t_step);
+    if (w_.fp8) run_blocks_stream_batch(s, cur, scratch, layout, padded, t_emb, si, lora, lora_set, progress, nullptr);
+    else run_blocks_resident_batch(s, cur, scratch, layout, padded, t_emb, si, lora, lora_set, progress, nullptr);
+
+    AXD_LOG("video batch (K=%d) step %d blocks: %.2f s (%.3f s/block)", K, step + 1, now_s() - t_blocks,
+            (now_s() - t_blocks) / kDitLayers);
+    if (w_.stream)
+        AXD_LOG("video batch step %d block stream: %zu layers read so far, waited %.2f s for weights, read time %.2f s",
+                step + 1, w_.stream->layers_read(), w_.stream->wait_seconds(), w_.stream->io_seconds());
+
+    const auto &fin_aw = (lora_set && lora_set->has_adaln && !lora_set->final_adaln_w.empty())
+                             ? lora_set->final_adaln_w
+                             : w_.final_adaln_w;
+    const auto &fin_ab = (lora_set && lora_set->has_adaln && !lora_set->final_adaln_b.empty())
+                             ? lora_set->final_adaln_b
+                             : w_.final_adaln_b;
+    const auto fad = vhost::final_adaln(fin_aw, fin_ab, t_emb);
+    s.final_shift.buf().upload(fad.data(), size_t(3) * kDitHidden * 2);
+    s.final_scale.buf().upload(fad.data() + size_t(3) * kDitHidden, size_t(3) * kDitHidden * 2);
+
+    const int audio_start = layout.text_len + layout.cond_rows;
+    const int video_start = audio_start + layout.g.audio_rows;
+    const size_t vn = size_t(layout.g.video_rows) * kPatchDim;
+    const size_t an = size_t(layout.g.audio_rows) * vhost::kAudioPatchDim;
+    video_velocities.resize(size_t(K));
+    audio_velocities.resize(size_t(K));
+    std::vector<uint16_t> vb(vn), ab(an);
+    for (int k = 0; k < K; ++k) {
+        if (w_.fp8) run_final_stream(s, cur[size_t(k)], padded);
+        else run_final_resident(s, cur[size_t(k)], padded);
+        s.video.buf().download(vb.data(), vn * 2, size_t(video_start) * kPatchDim * 2);
+        s.audio.buf().download(ab.data(), an * 2, size_t(audio_start) * vhost::kAudioPatchDim * 2);
+        auto &vv = video_velocities[size_t(k)];
+        auto &av = audio_velocities[size_t(k)];
+        vv.resize(vn);
+        av.resize(an);
+        for (size_t j = 0; j < vn; ++j) vv[j] = bf16_to_f32(vb[j]);
+        for (size_t j = 0; j < an; ++j) av[j] = bf16_to_f32(ab[j]);
+    }
+}
+
+void VideoDit::run_blocks_resident_batch(Shape &s, std::vector<Buf> &cur, Buf &scratch, const vhost::Layout &layout,
+                                         int padded, const std::vector<float> &t_emb,
+                                         const vhost::StepIndices &si, bool lora,
+                                         const VideoLoraSet *lora_set, Progress *progress, VideoDitStepDebug *debug) {
+    const int K = int(cur.size());
+    Model &blk = block_kernel(padded, layout.used, lora).get();
+    const std::vector<float> aud_cond_emb =
+        si.has_audio_cond_override ? vhost::lerp_single_timestep(w_.t_table, si.audio_cond_timestep)
+                                   : std::vector<float>{};
+    for (int layer = 0; layer < kDitLayers; ++layer) {
+        if (progress && progress->cancel) throw Cancelled();
         const std::string p = "b" + std::to_string(layer) + ".";
         // resident: the block's tensors live in the bank; low memory: in the slot the streamer hands out
         const Buf slot = w_.stream ? w_.stream->acquire(layer) : Buf();
@@ -645,7 +1094,13 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
                 return slot.view(it->second.offset, it->second.size);
             }
         } bank{w_, slot, p, layer};
-        std::vector<uint16_t> ad = vhost::block_adaln(w_.adaln_w[layer], w_.adaln_b[layer], t_emb, 1, 3);
+        const auto &blk_aw = (lora_set && lora_set->has_adaln && !lora_set->adaln_w[size_t(layer)].empty())
+                                 ? lora_set->adaln_w[size_t(layer)]
+                                 : w_.adaln_w[layer];
+        const auto &blk_ab = (lora_set && lora_set->has_adaln && !lora_set->adaln_b[size_t(layer)].empty())
+                                 ? lora_set->adaln_b[size_t(layer)]
+                                 : w_.adaln_b[layer];
+        std::vector<uint16_t> ad = vhost::block_adaln(blk_aw, blk_ab, t_emb, 1, 3);
         // vhost::block_adaln is [3 timesteps, 18*H], row order tag*6+param.
         std::vector<uint16_t> params(size_t(6) * kAdalnSlots * kDitHidden, 0);
         for (int q = 0; q < 3; ++q)
@@ -653,11 +1108,12 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
                 for (int pp = 0; pp < 6; ++pp)
                     std::memcpy(&params[((size_t(pp) * kAdalnSlots + q * 3 + tag) * kDitHidden)],
                                 &ad[(size_t(q) * 18 + tag * 6 + pp) * kDitHidden], size_t(kDitHidden) * 2);
+        if (si.has_audio_cond_override)
+            vhost::patch_block_adaln_slot_tag(params, blk_aw, blk_ab, aud_cond_emb, si.audio_cond_slot, 2);
         s.adaln_params.buf().upload(params.data(), params.size() * 2);
         if (debug && layer == 0) debug->block0_params = params;
 
-        Bindings in = {{"x", cur},
-                       {"adaln_input", s.adaln_input},
+        Bindings in = {{"adaln_input", s.adaln_input},
                        {"combined_indices", s.combined},
                        {"norm1_weight", bank.get(p + "norm1")},
                        {"norm2_weight", bank.get(p + "norm2")},
@@ -697,91 +1153,54 @@ void VideoDit::run_step(int step, const vhost::Layout &layout, int padded, const
                        {"q_workspace", s.q_ws},
                        {"sequence_bounds", s.bounds}};
         if (lora) {
-            in["lora_a_qkv"] = bank.get(p + "qkv.lora_A");
-            in["lora_b_qkv"] = bank.get(p + "qkv.lora_B");
-            in["lora_a_out"] = bank.get(p + "out.lora_A");
-            in["lora_b_out"] = bank.get(p + "out.lora_B");
-            in["lora_a_fc1"] = bank.get(p + "fc1.lora_A");
-            in["lora_b_fc1"] = bank.get(p + "fc1.lora_B");
-            in["lora_a_fc2"] = bank.get(p + "fc2.lora_A");
-            in["lora_b_fc2"] = bank.get(p + "fc2.lora_B");
+            if (lora_set && lora_set->has_blocks) {
+                const auto &ab = upload_lora_layer(*lora_set, layer);
+                in["lora_a_qkv"] = ab[0];
+                in["lora_b_qkv"] = ab[1];
+                in["lora_a_out"] = ab[2];
+                in["lora_b_out"] = ab[3];
+                in["lora_a_fc1"] = ab[4];
+                in["lora_b_fc1"] = ab[5];
+                in["lora_a_fc2"] = ab[6];
+                in["lora_b_fc2"] = ab[7];
+            } else {
+                in["lora_a_qkv"] = bank.get(p + "qkv.lora_A");
+                in["lora_b_qkv"] = bank.get(p + "qkv.lora_B");
+                in["lora_a_out"] = bank.get(p + "out.lora_A");
+                in["lora_b_out"] = bank.get(p + "out.lora_B");
+                in["lora_a_fc1"] = bank.get(p + "fc1.lora_A");
+                in["lora_b_fc1"] = bank.get(p + "fc1.lora_B");
+                in["lora_a_fc2"] = bank.get(p + "fc2.lora_A");
+                in["lora_b_fc2"] = bank.get(p + "fc2.lora_B");
+            }
         }
-        block_kernel(padded, layout.used, lora)
-            .get()
-            .run(in, {{"output", next},
-                      {"attention_output", s.attention_output},
-                      {"residual_workspace", s.residual},
-                      {"ffn_workspace", s.ffn}});
-        if (w_.stream) w_.stream->release(layer);  // run() is synchronous: the slot is no longer read
-        std::swap(cur, next);
-        if (debug && (layer == 0 || layer == kDitLayers - 1)) {
+        for (int k = 0; k < K; ++k) {
+            in["x"] = cur[size_t(k)];
+            blk.run(in, {{"output", scratch},
+                         {"attention_output", s.attention_output},
+                         {"residual_workspace", s.residual},
+                         {"ffn_workspace", s.ffn}});
+            std::swap(cur[size_t(k)], scratch);
+        }
+        if (w_.stream) w_.stream->release(layer);  // all K seeds finished reading this slot
+        if (debug && K == 1 && (layer == 0 || layer == kDitLayers - 1)) {
             auto &dst = layer == 0 ? debug->block0 : debug->block49;
-            dst.resize(packed.size());
-            cur.download(dst.data(), dst.size() * 2);
+            dst.resize(size_t(padded) * kDitHidden);
+            cur[0].download(dst.data(), dst.size() * 2);
         }
-        timing.decode_head += 0;  // keep the field populated in the per-step timing object
     }
-
-    AXD_LOG("video step %d blocks: %.2f s (%.3f s/block)", step + 1, now_s() - t_blocks, (now_s() - t_blocks) / kDitLayers);
-    if (w_.stream)
-        AXD_LOG("video step %d block stream: %zu layers read so far, waited %.2f s for weights, read time %.2f s",
-                step + 1, w_.stream->layers_read(), w_.stream->wait_seconds(), w_.stream->io_seconds());
-    const auto fad = vhost::final_adaln(w_.final_adaln_w, w_.final_adaln_b, t_emb);
-    if (debug) debug->final_adaln = fad;
-    s.final_shift.buf().upload(fad.data(), size_t(3) * kDitHidden * 2);
-    s.final_scale.buf().upload(fad.data() + size_t(3) * kDitHidden,
-                               size_t(3) * kDitHidden * 2);
-    auto &fb = *w_.shared;
-    if (w_.fp8) run_final_stream(s, cur, padded);
-    else final_kernel(padded).get().run(
-        {{"x", cur},
-         {"inverse_indices", s.inverse},
-         {"adaln_input", s.adaln_input},
-         {"norm_weight", fb.get("final.norm")},
-         {"shift_input", s.final_shift},
-         {"scale_input", s.final_scale},
-         {"final_adaln_workspace", s.final_ws},
-         {"video_weight", fb.get("final.video_out.w")},
-         {"video_bias", fb.get("final.video_out.b")},
-         {"audio_weight", fb.get("final.audio_out.w")},
-         {"audio_bias", fb.get("final.audio_out.b")}},
-        {{"video_output", s.video}, {"audio_output", s.audio}});
-
-    const int audio_start = layout.text_len + layout.cond_rows;
-    const int video_start = audio_start + layout.g.audio_rows;
-    const size_t vn = size_t(layout.g.video_rows) * kPatchDim;
-    const size_t an = size_t(layout.g.audio_rows) * vhost::kAudioPatchDim;
-    std::vector<uint16_t> vb, ab;
-    if (debug) {
-        vb.resize(size_t(padded) * kPatchDim);
-        ab.resize(size_t(padded) * vhost::kAudioPatchDim);
-        s.video.buf().download(vb.data(), vb.size() * 2);
-        s.audio.buf().download(ab.data(), ab.size() * 2);
-        debug->final_video = std::move(vb);
-        debug->final_audio = std::move(ab);
-    } else {
-        vb.resize(vn);
-        ab.resize(an);
-        s.video.buf().download(vb.data(), vn * 2, size_t(video_start) * kPatchDim * 2);
-        s.audio.buf().download(ab.data(), an * 2, size_t(audio_start) * vhost::kAudioPatchDim * 2);
-    }
-    const uint16_t *vb_data =
-        (debug ? debug->final_video.data() : vb.data()) + (debug ? size_t(video_start) * kPatchDim : 0);
-    const uint16_t *ab_data =
-        (debug ? debug->final_audio.data() : ab.data()) + (debug ? size_t(audio_start) * vhost::kAudioPatchDim : 0);
-    video_velocity.resize(vn);
-    audio_velocity.resize(an);
-    for (size_t i = 0; i < vn; ++i) video_velocity[i] = bf16_to_f32(vb_data[i]);
-    for (size_t i = 0; i < an; ++i) audio_velocity[i] = bf16_to_f32(ab_data[i]);
-    (void)row;
 }
 
-// The 50 FP8 stream blocks of one step. Launch plan as in the reference host code: per block, QKV for every
-// 512-row chunk (fills the chunk's Q buffer and its slice of the K/V workspace), then attention + MLP per chunk.
+// The 50 FP8 stream blocks of one step, executing all K seeds in lockstep per block before releasing the
+// streamed weight slot. Launch plan as in the reference host code: per (block, seed), QKV for every 512-row
+// chunk (fills the chunk's Q buffer and its slice of the K/V workspace), then attention + MLP per chunk.
 // The sequence is one segment; rows past `used` in the last chunk are filler (x = 1, index 0, zero RoPE) that the
 // attention kernel masks by valid_len and whose outputs are never read.
-Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padded, const std::vector<float> &t_emb,
-                                bool lora, VideoDitStepDebug *debug) {
+void VideoDit::run_blocks_stream_batch(Shape &s, std::vector<Buf> &cur, Buf &scratch, const vhost::Layout &layout,
+                                       int padded, const std::vector<float> &t_emb,
+                                       const vhost::StepIndices &si, bool lora,
+                                       const VideoLoraSet *lora_set, Progress *progress, VideoDitStepDebug *debug) {
+    const int K = int(cur.size());
     const int used = layout.used;
     const int chunks = (used + kStreamTile - 1) / kStreamTile;
     if (chunks * kStreamTile != padded) fail("video stream DiT: buffers are not whole chunks");
@@ -820,11 +1239,14 @@ Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padde
         if (!ones.empty()) x.upload(ones.data(), ones.size() * 2, size_t(used) * row);
     };
 
-    Buf cur = s.x[0], next = s.x[1];
-    fill_tail(cur);
+    for (int k = 0; k < K; ++k) fill_tail(cur[size_t(k)]);
+    const std::vector<float> aud_cond_emb =
+        si.has_audio_cond_override ? vhost::lerp_single_timestep(w_.t_table, si.audio_cond_timestep)
+                                   : std::vector<float>{};
     const size_t slot_bytes = size_t(kAdalnSlots) * kDitHidden * 2;
     auto P = [&](int p) { return s.adaln_params.buf().view(size_t(p) * slot_bytes, slot_bytes); };
     for (int layer = 0; layer < kDitLayers; ++layer) {
+        if (progress && progress->cancel) throw Cancelled();
         const Buf slot = w_.stream ? w_.stream->acquire(layer) : Buf();
         auto T = [&](const std::string &name) {
             if (!w_.stream) return w_.blocks->get("b" + std::to_string(layer) + "." + name);
@@ -833,7 +1255,13 @@ Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padde
             if (it == index.end()) fail("tensor '" + name + "' not found in the streamed block");
             return slot.view(it->second.offset, it->second.size);
         };
-        std::vector<uint16_t> ad = vhost::block_adaln(w_.adaln_w[layer], w_.adaln_b[layer], t_emb, 1, 3);
+        const auto &blk_aw = (lora_set && lora_set->has_adaln && !lora_set->adaln_w[size_t(layer)].empty())
+                                 ? lora_set->adaln_w[size_t(layer)]
+                                 : w_.adaln_w[layer];
+        const auto &blk_ab = (lora_set && lora_set->has_adaln && !lora_set->adaln_b[size_t(layer)].empty())
+                                 ? lora_set->adaln_b[size_t(layer)]
+                                 : w_.adaln_b[layer];
+        std::vector<uint16_t> ad = vhost::block_adaln(blk_aw, blk_ab, t_emb, 1, 3);
         // vhost::block_adaln is [3 timesteps, 18*H], row order tag*6+param.
         std::vector<uint16_t> params(size_t(6) * kAdalnSlots * kDitHidden, 0);
         for (int q = 0; q < 3; ++q)
@@ -841,6 +1269,8 @@ Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padde
                 for (int pp = 0; pp < 6; ++pp)
                     std::memcpy(&params[((size_t(pp) * kAdalnSlots + q * 3 + tag) * kDitHidden)],
                                 &ad[(size_t(q) * 18 + tag * 6 + pp) * kDitHidden], size_t(kDitHidden) * 2);
+        if (si.has_audio_cond_override)
+            vhost::patch_block_adaln_slot_tag(params, blk_aw, blk_ab, aud_cond_emb, si.audio_cond_slot, 2);
         s.adaln_params.buf().upload(params.data(), params.size() * 2);
         if (debug && layer == 0) debug->block0_params = params;
 
@@ -848,22 +1278,16 @@ Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padde
         auto idx_chunk = [&](int c) { return s.combined.buf().view(size_t(c) * kStreamTile * 4, size_t(kStreamTile) * 4); };
         auto q_chunk = [&](int c) { return ws.q_chunks.buf().view(size_t(c) * kStreamQ, kStreamQ); };
 
+        const std::array<Buf, 8> *dyn_ab =
+            (lora && lora_set && lora_set->has_blocks) ? &upload_lora_layer(*lora_set, layer) : nullptr;
         Bindings q = {{"norm1_weight", T("norm1")},   {"shift_msa", P(0)},
                       {"scale_msa", P(1)},            {"qkv_weight", T("qkv.codes")},
                       {"q_norm_weight", T("q_norm")}, {"k_norm_weight", T("k_norm")},
                       {"position_ids", ws.positions}, {"qkv_scale", T("qkv.scales")}};
         if (lora) {
-            q["qkv_lora_a"] = T("qkv.lora_A");
-            q["qkv_lora_b"] = T("qkv.lora_B");
+            q["qkv_lora_a"] = dyn_ab ? (*dyn_ab)[0] : T("qkv.lora_A");
+            q["qkv_lora_b"] = dyn_ab ? (*dyn_ab)[1] : T("qkv.lora_B");
         }
-        for (int c = 0; c < chunks; ++c) {
-            q["x"] = x_chunk(cur, c);
-            q["combined_indices"] = idx_chunk(c);
-            q["rope_cache"] = s.rope.buf().view(size_t(c) * kStreamTile * 96 * 2, size_t(kStreamTile) * 96 * 2);
-            q["chunk_offset"] = ws.offsets.buf().view(size_t(c) * 4, 4);
-            qkv.submit(*stream_, q, {{"q_workspace", q_chunk(c)}, {"k_workspace", ws.k_ws}, {"v_workspace", ws.v_ws}});
-        }
-
         Bindings a = {{"k_workspace", ws.k_ws},      {"v_workspace", ws.v_ws},     {"range_stop", I.view(0, 4)},
                       {"range_step", I.view(4, 4)},  {"valid_len", I.view(8, 4)},  {"segment_offset", U.view(0, 4)},
                       {"tail_offset", U.view(4, 4)}, {"gate_msa", P(2)},           {"out_weight", T("out.codes")},
@@ -874,40 +1298,49 @@ Buf VideoDit::run_blocks_stream(Shape &s, const vhost::Layout &layout, int padde
                       {"fc2_weight", T("fc2.codes")},      {"fc1_scale", T("fc1.scales")},
                       {"fc2_scale", T("fc2.scales")}};
         if (lora) {
-            a["out_lora_a"] = T("out.lora_A");
-            a["out_lora_b"] = T("out.lora_B");
-            m["fc1_lora_a"] = T("fc1.lora_A");
-            m["fc1_lora_b"] = T("fc1.lora_B");
-            m["fc2_lora_a"] = T("fc2.lora_A");
-            m["fc2_lora_b"] = T("fc2.lora_B");
+            a["out_lora_a"] = dyn_ab ? (*dyn_ab)[2] : T("out.lora_A");
+            a["out_lora_b"] = dyn_ab ? (*dyn_ab)[3] : T("out.lora_B");
+            m["fc1_lora_a"] = dyn_ab ? (*dyn_ab)[4] : T("fc1.lora_A");
+            m["fc1_lora_b"] = dyn_ab ? (*dyn_ab)[5] : T("fc1.lora_B");
+            m["fc2_lora_a"] = dyn_ab ? (*dyn_ab)[6] : T("fc2.lora_A");
+            m["fc2_lora_b"] = dyn_ab ? (*dyn_ab)[7] : T("fc2.lora_B");
         }
         if (exact) {  // the packed B matrices already carry the LoRA scale; the FFN buffer is scratch only
             m["fc1_lora_scale"] = *ws.unit;
             m["fc2_lora_scale"] = *ws.unit;
             m["ffn_workspace"] = ws.ffn;
         }
-        for (int c = 0; c < chunks; ++c) {
-            a["q_chunk"] = q_chunk(c);
-            a["x"] = x_chunk(cur, c);
-            a["combined_indices"] = idx_chunk(c);
-            attn.submit(*stream_, a, {{"attention_workspace", ws.attn_ws},
-                                      {"residual_workspace", ws.residual},
-                                      {"attention_output", ws.attn_out}});
-            m["combined_indices"] = idx_chunk(c);
-            if (exact) mlp.submit(*stream_, m, {{"output", x_chunk(next, c)}});
-            else mlp.submit(*stream_, m, {{"ffn_workspace", ws.ffn}, {"output", x_chunk(next, c)}});
+        for (int k = 0; k < K; ++k) {
+            const Buf &in_x = cur[size_t(k)];
+            for (int c = 0; c < chunks; ++c) {
+                q["x"] = x_chunk(in_x, c);
+                q["combined_indices"] = idx_chunk(c);
+                q["rope_cache"] = s.rope.buf().view(size_t(c) * kStreamTile * 96 * 2, size_t(kStreamTile) * 96 * 2);
+                q["chunk_offset"] = ws.offsets.buf().view(size_t(c) * 4, 4);
+                qkv.submit(*stream_, q, {{"q_workspace", q_chunk(c)}, {"k_workspace", ws.k_ws}, {"v_workspace", ws.v_ws}});
+            }
+            for (int c = 0; c < chunks; ++c) {
+                a["q_chunk"] = q_chunk(c);
+                a["x"] = x_chunk(in_x, c);
+                a["combined_indices"] = idx_chunk(c);
+                attn.submit(*stream_, a, {{"attention_workspace", ws.attn_ws},
+                                          {"residual_workspace", ws.residual},
+                                          {"attention_output", ws.attn_out}});
+                m["combined_indices"] = idx_chunk(c);
+                if (exact) mlp.submit(*stream_, m, {{"output", x_chunk(scratch, c)}});
+                else mlp.submit(*stream_, m, {{"ffn_workspace", ws.ffn}, {"output", x_chunk(scratch, c)}});
+            }
+            stream_->sync();  // finish seed k before reusing StreamWs and swapping scratch
+            std::swap(cur[size_t(k)], scratch);
+            fill_tail(cur[size_t(k)]);
         }
-        stream_->sync();  // the queued launches read this block's weights and the adaln upload buffer
-        if (w_.stream) w_.stream->release(layer);
-        std::swap(cur, next);
-        fill_tail(cur);
-        if (debug && (layer == 0 || layer == kDitLayers - 1)) {
+        if (w_.stream) w_.stream->release(layer);  // all K seeds finished reading this block slot
+        if (debug && K == 1 && (layer == 0 || layer == kDitLayers - 1)) {
             auto &dst = layer == 0 ? debug->block0 : debug->block49;
             dst.resize(size_t(padded) * kDitHidden);
-            cur.download(dst.data(), dst.size() * 2);
+            cur[0].download(dst.data(), dst.size() * 2);
         }
     }
-    return cur;
 }
 
 void VideoDit::run_final_stream(Shape &s, const Buf &x, int padded) {
@@ -928,6 +1361,23 @@ void VideoDit::run_final_stream(Shape &s, const Buf &x, int padded) {
                                                         size_t(kStreamTile) * vhost::kAudioPatchDim * 2)}});
     }
     stream_->sync();
+}
+
+void VideoDit::run_final_resident(Shape &s, const Buf &x, int padded) {
+    auto &fb = *w_.shared;
+    final_kernel(padded).get().run(
+        {{"x", x},
+         {"inverse_indices", s.inverse},
+         {"adaln_input", s.adaln_input},
+         {"norm_weight", fb.get("final.norm")},
+         {"shift_input", s.final_shift},
+         {"scale_input", s.final_scale},
+         {"final_adaln_workspace", s.final_ws},
+         {"video_weight", fb.get("final.video_out.w")},
+         {"video_bias", fb.get("final.video_out.b")},
+         {"audio_weight", fb.get("final.audio_out.w")},
+         {"audio_bias", fb.get("final.audio_out.b")}},
+        {{"video_output", s.video}, {"audio_output", s.audio}});
 }
 
 size_t VideoDitWeights::stream_bytes() const {

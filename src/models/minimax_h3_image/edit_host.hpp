@@ -51,6 +51,11 @@ std::vector<float> crop_to_patches(const std::vector<float> &latent, int channel
 // Qwen3-VL pixel packing: [grid_h*grid_w, 1536] float and grid (1, grid_h, grid_w) in 16-px patch units.
 std::vector<float> vit_pixel_values(const Image &img, std::array<int, 3> &grid_thw);
 
+// Qwen3-VL 2-frame video block pixel packing: [grid_h*grid_w, 1536] float and grid (1, grid_h, grid_w)
+// where frame0 fills temporal slot 0 and frame1 fills temporal slot 1 (matches ComfyUI process_video_block).
+std::vector<float> vit_pixel_values_video_block(const Image &frame0, const Image &frame1,
+                                                std::array<int, 3> &grid_thw);
+
 struct Presentation {
     std::vector<int32_t> ids;
     std::vector<int32_t> token_tags;  // H3 tags: 1 text, 0 vision block

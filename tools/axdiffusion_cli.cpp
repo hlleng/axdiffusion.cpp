@@ -4,7 +4,7 @@
 //                   [--blocks N] [--dump-dir DIR] [--quiet]
 //   axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT
 //                   [--image first.png|reference.png]... [--last-image last.png] [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]
-//                   [--duration 3|5|15] [--steps 4|8] [--seed N] [--out out.mp4]
+//                   [--duration 3|5|6|8|10|15] [--steps 4|8] [--seed N] [--out out.mp4]
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -25,8 +25,10 @@ static void usage() {
                  "                       [--repeat N] [--steps N] [--blocks N] [--dump-dir DIR] [--quiet]\n"
                  "                       [--refine 1|2]   (two-pass: half-size image, then N steps at --size)\n"
                  "       axdiffusion-cli --model DIR --task txt2video|img2video|ref2video --prompt TEXT\n"
-                 "                       [--image first.png|reference.png]... [--last-image last.png] [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
-                 "                       [--duration 3|5|15] [--steps 4|8] [--seed N] [--out out.mp4]\n"
+                 "                       [--image first.png|reference.png]... [--last-image last.png]\n"
+                 "                       [--ref-video ref.mp4]... [--ref-audio ref.wav]... [--no-ref-video-audio]\n"
+                 "                       [--resolution 240p|360p|480p|768p] [--aspect auto|21:9|16:9|4:3|1:1|3:4|9:16]\n"
+                 "                       [--duration 3|5|6|8|10|15] [--steps 1..50] [--single-stage] [--lora-dir DIR] [--lora NAME[:SCALE]]... [--seed N] [--out out.mp4]\n"
                  "       common: [--device N]   (AXCL card index, default 0)\n"
                  "               [--memory low|resident]   (low: load weights per phase and stream DiT layers from disk)\n");
 }
@@ -39,6 +41,12 @@ int main(int argc, char **argv) {
     double duration = 3.0;
     std::string last_image;  // img2video: pin the last frame (alone or after --image)
     bool out_set = false;
+    bool ref_video_audio = true;
+    struct RawRefArg {
+        axd::RefKind kind;
+        std::string path;
+    };
+    std::vector<RawRefArg> raw_refs;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -70,6 +78,15 @@ int main(int argc, char **argv) {
         else if (a == "--frames") aligned_frames = std::stoi(next());
         else if (a == "--repeat") repeat = std::stoi(next());
         else if (a == "--steps") req.steps = std::stoi(next());
+        else if (a == "--single-stage") req.single_stage = true;
+        else if (a == "--stop-step") req.stop_step = std::stoi(next());
+        else if (a == "--seed-mode") {
+            const std::string v = next();
+            if (!axd::parse_seed_mode(v, req.seed_mode)) {
+                std::fprintf(stderr, "bad --seed-mode %s (use native or pyramid)\n", v.c_str());
+                return 2;
+            }
+        }
         else if (a == "--refine") req.refine_steps = std::stoi(next());
         else if (a == "--blocks") req.blocks = std::stoi(next());
         else if (a == "--dump-dir") req.dump_dir = next();
@@ -81,7 +98,10 @@ int main(int argc, char **argv) {
             if (v != "low" && v != "resident") { std::fprintf(stderr, "bad --memory %s (use low or resident)\n", v.c_str()); return 2; }
             opt.low_memory = v == "low";
         }
-        else if (a == "--image") req.images.push_back(axd::load_image(next()));
+        else if (a == "--image") raw_refs.push_back({axd::RefKind::image, next()});
+        else if (a == "--ref-video") raw_refs.push_back({axd::RefKind::video, next()});
+        else if (a == "--ref-audio") raw_refs.push_back({axd::RefKind::audio, next()});
+        else if (a == "--no-ref-video-audio") ref_video_audio = false;
         else if (a == "--last-image") last_image = next();
         else if (a == "--lora") {
             std::string v = next();
@@ -103,12 +123,35 @@ int main(int argc, char **argv) {
         usage();
         return 2;
     }
+    try {
+        for (const auto &ra : raw_refs) {
+            if (ra.kind == axd::RefKind::image) {
+                req.images.push_back(axd::load_image(ra.path));
+                req.ref_items.push_back({axd::RefKind::image, req.images.size() - 1, false});
+            } else if (ra.kind == axd::RefKind::video) {
+                req.videos.push_back(axd::load_video(ra.path, 24, ref_video_audio));
+                req.ref_items.push_back({axd::RefKind::video, req.videos.size() - 1, ref_video_audio});
+            } else if (ra.kind == axd::RefKind::audio) {
+                req.audios.push_back(axd::load_audio(ra.path, 32000, 2));
+                req.ref_items.push_back({axd::RefKind::audio, req.audios.size() - 1, false});
+            }
+        }
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "error: %s\n", e.what());
+        return 2;
+    }
     if (task.empty()) {
-        if (!req.images.empty()) req.task = axd::Task::edit;
+        if (!req.videos.empty() || !req.audios.empty()) req.task = axd::Task::ref2video;
+        else if (!req.images.empty()) req.task = axd::Task::edit;
     } else if (!axd::parse_task(task, req.task)) {
         std::fprintf(stderr, "unknown --task %s\n", task.c_str());
         return 2;
     }
+    if ((!req.videos.empty() || !req.audios.empty()) && req.task != axd::Task::ref2video) {
+        std::fprintf(stderr, "error: --ref-video and --ref-audio require --task ref2video\n");
+        return 2;
+    }
+    if (req.task != axd::Task::ref2video) req.ref_items.clear();
     if (!last_image.empty()) {
         if (req.task != axd::Task::img2video) {
             std::fprintf(stderr, "error: --last-image needs --task img2video\n");

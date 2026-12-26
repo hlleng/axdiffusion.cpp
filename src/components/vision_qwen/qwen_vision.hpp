@@ -43,11 +43,14 @@ private:
 
     std::map<int, Tier> tiers_;  // by capacity (rows)
     std::unique_ptr<TensorBank> bank_;
-    std::vector<uint16_t> patch_weight_;  // [1152,768] bf16 (temporal kernels summed); bank source
+    std::vector<uint16_t> patch_weight_;     // [1152,768] bf16 (temporal kernels summed); still-image fast path
+    std::vector<uint16_t> patch_weight_t0_;  // [1152,768] bf16 (temporal tap 0); 2-frame video block
+    std::vector<uint16_t> patch_weight_t1_;  // [1152,768] bf16 (temporal tap 1); 2-frame video block
+    std::vector<uint16_t> zero_bias_;        // [1152] bf16 zeros for pass 2 of 2-frame video block embed
     std::vector<float> pos_table_;        // [48*48,1152]
     std::unique_ptr<Stream> stream_;
     int cap_ = 0;  // capacity the buffers below are sized for
-    DeviceBuffer bounds_, px_, pos_, cos_, sin_, x_[2], q_, k_, v_, attn_, out_[4];
+    DeviceBuffer bounds_, px_, px1_, pos_, cos_, sin_, x_[2], q_, k_, v_, attn_, out_[4];
     DeviceBuffer key_bias_;  // [cap,16] bf16, masks the padded keys of a partial last 128-row tile
 };
 

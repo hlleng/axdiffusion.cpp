@@ -86,17 +86,47 @@ struct Layout {
     Geometry g;
     int text_len = 0;
     int cond_frames = 0;
-    // Ref2VA stores one entry per reference image, in request order.  The
-    // entries carry each image's own latent grid; FL2VA leaves this empty.
+    enum class RefKind { image, audio, video, video_audio };
+    // Ref2VA stores one entry per reference block (image, audio, video, or video_audio), in request order.
+    // FL2VA leaves this empty.
     struct CondBlock {
-        int latent_h = 0, latent_w = 0, rows = 0;
+        RefKind kind = RefKind::image;
+        int latent_t = 1;     // 1 for image, >0 for video/video_audio, 0 for audio
+        int latent_h = 0, latent_w = 0;
+        int ref_audio_t = 0;  // >0 for audio/video_audio, 0 for image/video
+        int rows = 0;         // visual rows = latent_t * (latent_h / 2) * (latent_w / 2)
+        int audio_rows = 0;   // audio rows = 2 * ref_audio_t
     };
     std::vector<CondBlock> cond_blocks;
     // FL2VA: the frame each condition block pins (0 first, -1 last), in block order.
     std::vector<int> keyframe_indices;
     std::vector<int32_t> text_tags;  // per text row: 1 text, 0 vision
-    int cond_rows = 0;
+    int cond_video_rows = 0;
+    int cond_audio_rows = 0;
+    int cond_rows = 0;  // = cond_video_rows + cond_audio_rows
     int used = 0;
+
+    bool has_ref_audio() const { return cond_audio_rows > 0; }
+    bool has_ref_visual() const { return cond_video_rows > 0; }
+};
+
+struct RefBlockSpec {
+    Layout::RefKind kind = Layout::RefKind::image;
+    int latent_t = 1;
+    int latent_h = 0;
+    int latent_w = 0;
+    int ref_audio_t = 0;
+};
+
+struct PresentationPart {
+    std::vector<int32_t> label_ids;  // text tokens (tag=1, mm=0)
+    int vision_tokens = 0;           // if >0, appends <vision_start> + N*<image_pad> + <vision_end>
+};
+
+struct VideoVitBlock {
+    int frame0 = 0;
+    int frame1 = 0;
+    double timestamp = 0.0;  // midpoint seconds for "<%.1f seconds>"
 };
 
 struct TextPresentation {
@@ -113,6 +143,8 @@ struct VideoTier {
 };
 
 int align_frame_count(int frames);
+// Reference video frame alignment (ComfyUI MiniMaxH3ReferenceToVideo): snap DOWN to 17k+5 (min 5).
+int align_ref_video_frames(int frames);
 int video_latent_t(int frame_count);
 int decoded_frame_count(int latent_t);
 Geometry video_geometry(double duration_seconds, int width, int height);
@@ -125,6 +157,9 @@ Layout packed_layout(const Geometry &g, int text_len, int cond_frames,
 // Ref2VA packed layout: one independently sized reference block per image.
 Layout packed_layout(const Geometry &g, int text_len, const std::vector<std::array<int, 2>> &reference_latent_hw,
                      const std::vector<int32_t> *text_tags = nullptr);
+// Full Ref2VA packed layout: arbitrary sequence of image, audio, video, and video_audio reference blocks.
+Layout packed_layout(const Geometry &g, int text_len, const std::vector<RefBlockSpec> &refs,
+                     const std::vector<int32_t> *text_tags = nullptr);
 // FL2VA presentation: optional "<Picture 1>: " label + vision block, then the prompt.
 TextPresentation text_presentation(const std::vector<int32_t> &label_ids,
                                    const std::vector<int32_t> &prompt_ids, int image_tokens,
@@ -135,9 +170,18 @@ TextPresentation text_presentation_multi(const std::vector<std::vector<int32_t>>
                                          const std::vector<int32_t> &prompt_ids,
                                          const std::vector<int> &image_tokens, int vision_start_id,
                                          int image_pad_id, int vision_end_id);
+// General Ref2VA presentation across arbitrary text labels (<Picture i>, <Audio j>, <Video k>, <T.T seconds>)
+// and vision blocks, followed by the prompt.
+TextPresentation text_presentation_parts(const std::vector<PresentationPart> &parts,
+                                         const std::vector<int32_t> &prompt_ids, int vision_start_id,
+                                         int image_pad_id, int vision_end_id);
 // Keep the aspect ratio, scale the short edge to `short_edge`, then round each
 // axis to the nearest multiple of 32 (minimum 32).  Returns {width, height}.
 std::array<int, 2> reference_image_size(int width, int height, int short_edge);
+// Down-only reference video canvas capped at video_canvas(short_edge, width, height), rounded to 32.
+std::array<int, 2> ref_video_canvas(int width, int height, int short_edge = 768);
+// 2 fps temporal 2-frame block plan for Qwen3-VL video conditioning (matches ComfyUI minimax.py).
+std::vector<VideoVitBlock> ref_video_vit_blocks(int frame_count, int fps = kFps);
 std::vector<float> time_shift_sigmas(int steps, float shift);
 // Output aspect ratios the serving API accepts (upstream task_profiles MINIMAX_H3_FINITE_ASPECT_RATIOS).
 const std::vector<std::string> &video_aspect_ratios();
@@ -157,8 +201,13 @@ int select_video_tier(int used, const std::vector<VideoTier> &tiers);
 
 struct StepIndices {
     float timesteps[3] = {0, 0, 0};  // the unique values, last repeated to length 3
-    std::vector<uint32_t> combined;   // padded rows, tag + 3 * slot
-    std::vector<int32_t> inverse;     // padded rows, slot
+    // When both visual refs (0.999) and audio refs (1.0) are active with tv != ta,
+    // ref_audio shares slot `audio_cond_slot` with tag=2 while its AdaLN row is evaluated at `audio_cond_timestep` (1.0).
+    bool has_audio_cond_override = false;
+    int audio_cond_slot = 0;
+    float audio_cond_timestep = 1.0f;
+    std::vector<uint32_t> combined;  // padded rows, tag + 3 * slot
+    std::vector<int32_t> inverse;    // padded rows, slot
 };
 StepIndices step_indices(const Layout &layout, int padded, float sigma_video, float sigma_audio);
 
@@ -186,6 +235,14 @@ std::vector<float> condition_noise_aug(const std::vector<float> &clean, const st
                                        double timestep);
 std::vector<float> euler_update(const std::vector<float> &state, const std::vector<float> &velocity,
                                 float sigma_cur, float sigma_next);
+// Resolution-consistent pyramid noise: canonical 768p latent grid for the matching aspect ratio,
+// variance-preserving area pooling (exact N(0,1) marginals for integer and fractional scale ratios),
+// and latent noise generator (identity with native TorchGenerator at 768p).
+std::array<int, 2> canonical_pyramid_latent_hw(int latent_h, int latent_w);
+std::vector<float> area_pool_variance_preserving(const std::vector<float> &src, int channels, int t,
+                                                 int src_h, int src_w, int dst_h, int dst_w);
+std::vector<float> pyramid_video_noise(uint64_t seed, int latent_t, int latent_h, int latent_w,
+                                       int canon_h = 0, int canon_w = 0);
 // Undo the DiT-side per-channel normalisation.  video keeps its [C,T,H,W]
 // channel-major layout, audio keeps the saved [C,2,T] channel-major layout
 // and the extra /4 baked into the audio VAE input.
@@ -193,8 +250,14 @@ std::vector<float> denormalize_video_latent(const std::vector<float> &latent, in
 std::vector<float> denormalize_audio_latent(const std::vector<float> &latent, int audio_t);
 
 std::vector<float> lerp_timestep_table(const std::vector<float> &table, const float *timesteps, int count);
+std::vector<float> lerp_single_timestep(const std::vector<float> &table, float timestep);
 std::vector<uint16_t> block_adaln(const std::vector<uint16_t> &adaln_w, const std::vector<uint16_t> &adaln_b,
                                   const std::vector<float> &t_emb, int blocks, int slots);
+// Overwrite the 6 parameters (shift/scale/gate for msa/mlp) of a single (slot_q, tag) entry in
+// params [6, 9, kHidden] using a single 8-float timestep embedding.
+void patch_block_adaln_slot_tag(std::vector<uint16_t> &params, const std::vector<uint16_t> &adaln_w,
+                                const std::vector<uint16_t> &adaln_b, const std::vector<float> &t_emb_8,
+                                int slot_q, int tag);
 std::vector<uint16_t> final_adaln(const std::vector<uint16_t> &adaln_w, const std::vector<uint16_t> &adaln_b,
                                   const std::vector<float> &t_emb);
 
@@ -220,6 +283,21 @@ struct SolGeometry {
     std::vector<SolShift> shifts;
 };
 SolGeometry build_sol_geometry(int T, int H, int W, int band_rows = kSolBandRows);
+
+// Temporal overlap-tiling plan for Sol VAE decoding when T exceeds a single-pass cap.
+// Windows always start on a kSolBlock (=5) boundary so period-5 modulo RoPE and 17-frame
+// block boundaries align 1:1 with zero frame shift.
+struct SolTemporalWindow {
+    int lat_start = 0;         // start latent index in [0, T), multiple of kSolBlock (5)
+    int lat_len = 0;           // window latent length (e.g. 37)
+    int frame_start = 0;       // absolute output frame index for window local frame 0
+    int keep_local_start = 0;  // first local frame emitted from this window (after left warm-up)
+    int keep_local_end = 0;    // exclusive local frame end emitted from this window
+    int fade_frames = 0;       // leading kept frames crossfaded with previous window (0 for window 0)
+};
+std::vector<SolTemporalWindow> sol_temporal_window_plan(int total_t, int window_t = 37, int overlap_blocks = 2);
+// Smooth cosine crossfade weight for frame index j in [0, fade_frames); w_prev = 1.0 - w_curr.
+double sol_crossfade_weight(int j, int fade_frames);
 
 // BigVGAN chunk plan: zero-pad T to 200, decode 200-step chunks with a
 // 42-step receptive-field halo, then retain each chunk's own samples.

@@ -63,17 +63,26 @@ VisionEncoder::VisionEncoder(const ModelDir &dir) {
         for (auto n : {"norm", "linear_fc1", "linear_fc2"})
             for (auto s : {".weight", ".bias"}) add(p + n + s);
     add("patch_embed.proj.bias");
-    {  // a still image repeats its frame, so the two temporal kernels of the Conv3d add: [1152,3,2,16,16] -> [1152,768]
+    {  // Split Conv3d [1152,3,2,16,16] into summed (still image) plus separate temporal taps t0/t1 (2-frame video).
         auto w = to_f32(st.get(kPrefix + "patch_embed.proj.weight"));
         if (w.size() != size_t(kHidden) * kPatchDim) fail("unexpected vision patch_embed shape");
         patch_weight_.resize(size_t(kHidden) * kFrameDim);
+        patch_weight_t0_.resize(size_t(kHidden) * kFrameDim);
+        patch_weight_t1_.resize(size_t(kHidden) * kFrameDim);
+        zero_bias_.assign(kHidden, 0);
         for (int o = 0; o < kHidden; ++o)
             for (int c = 0; c < 3; ++c)
                 for (int p = 0; p < 256; ++p) {
                     const float *src = &w[(size_t(o) * 3 + c) * 512];
-                    patch_weight_[size_t(o) * kFrameDim + c * 256 + p] = f32_to_bf16(src[p] + src[256 + p]);
+                    const size_t dst = size_t(o) * kFrameDim + c * 256 + p;
+                    patch_weight_[dst] = f32_to_bf16(src[p] + src[256 + p]);
+                    patch_weight_t0_[dst] = f32_to_bf16(src[p]);
+                    patch_weight_t1_[dst] = f32_to_bf16(src[256 + p]);
                 }
         bank_->add("patch_embed.proj.weight", patch_weight_.data(), patch_weight_.size() * 2);
+        bank_->add("patch_embed.proj.weight_t0", patch_weight_t0_.data(), patch_weight_t0_.size() * 2);
+        bank_->add("patch_embed.proj.weight_t1", patch_weight_t1_.data(), patch_weight_t1_.size() * 2);
+        bank_->add("patch_embed.proj.zero_bias", zero_bias_.data(), zero_bias_.size() * 2);
     }
     pos_table_ = to_f32(st.get(kPrefix + "pos_embed.weight"));
     if (pos_table_.size() != size_t(kPosSide) * kPosSide * kHidden) fail("unexpected vision pos_embed shape");
@@ -126,17 +135,38 @@ VisionFeatures VisionEncoder::encode(const std::vector<float> &pixel_values, int
     Tier &tier = it->second;
     workspace(cap);
 
-    // host tables for this grid: first-frame pixels, interpolated positions, rotary cos/sin (zero in the padded tail)
+    // host tables for this grid: frame pixels, interpolated positions, rotary cos/sin (zero in the padded tail)
     const auto order = merge_order(gh, gw);
+    bool two_frame = false;
+    for (int r = 0; r < used && !two_frame; ++r)
+        for (int c = 0; c < 3 && !two_frame; ++c) {
+            const float *src = &pixel_values[size_t(r) * kPatchDim + c * 512];
+            for (int p = 0; p < 256; ++p)
+                if (src[p] != src[256 + p]) {
+                    two_frame = true;
+                    break;
+                }
+        }
     {
-        std::vector<uint16_t> px(size_t(cap) * kFrameDim, 0);
+        std::vector<uint16_t> px0(size_t(cap) * kFrameDim, 0);
+        std::vector<uint16_t> px1;
+        if (two_frame) px1.assign(size_t(cap) * kFrameDim, 0);
         for (int r = 0; r < used; ++r)
             for (int c = 0; c < 3; ++c) {
                 const float *src = &pixel_values[size_t(r) * kPatchDim + c * 512];
-                uint16_t *dst = &px[size_t(r) * kFrameDim + c * 256];
-                for (int p = 0; p < 256; ++p) dst[p] = f32_to_bf16(src[p]);
+                uint16_t *dst0 = &px0[size_t(r) * kFrameDim + c * 256];
+                for (int p = 0; p < 256; ++p) dst0[p] = f32_to_bf16(src[p]);
+                if (two_frame) {
+                    uint16_t *dst1 = &px1[size_t(r) * kFrameDim + c * 256];
+                    for (int p = 0; p < 256; ++p) dst1[p] = f32_to_bf16(src[256 + p]);
+                }
             }
-        px_.buf().upload(px.data(), px.size() * 2);
+        px_.buf().upload(px0.data(), px0.size() * 2);
+        if (two_frame) {
+            if (px1_.size() != size_t(cap) * kFrameDim * 2)
+                px1_ = DeviceBuffer(size_t(cap) * kFrameDim * 2, "vit-px1");
+            px1_.buf().upload(px1.data(), px1.size() * 2);
+        }
     }
     {
         std::vector<int> h0(gh), h1(gh), w0(gw), w1(gw);
@@ -197,10 +227,22 @@ VisionFeatures VisionEncoder::encode(const std::vector<float> &pixel_values, int
     const Buf bounds = bounds_.buf();
     Model &embed = kernel(tier, "embed"), &pre = kernel(tier, "pre"), &attn = kernel(tier, masked ? "attn-masked" : "attn"),
           &post = kernel(tier, "post"), &merge = kernel(tier, "merge"), &merge_ds = kernel(tier, "merge-ds");
-    embed.submit(*stream_,
-                 {{"sequence_bounds", bounds}, {"px", px_}, {"w_patch", w("patch_embed.proj.weight")},
-                  {"b_patch", w("patch_embed.proj.bias")}, {"pos", pos_}},
-                 {{"out", x_[0]}});
+    if (two_frame) {
+        // Two-pass linear patch_embed: x_[1] = f0 @ W0^T + b + pos, then x_[0] = f1 @ W1^T + 0 + x_[1].
+        embed.submit(*stream_,
+                     {{"sequence_bounds", bounds}, {"px", px_}, {"w_patch", w("patch_embed.proj.weight_t0")},
+                      {"b_patch", w("patch_embed.proj.bias")}, {"pos", pos_}},
+                     {{"out", x_[1]}});
+        embed.submit(*stream_,
+                     {{"sequence_bounds", bounds}, {"px", px1_}, {"w_patch", w("patch_embed.proj.weight_t1")},
+                      {"b_patch", w("patch_embed.proj.zero_bias")}, {"pos", x_[1]}},
+                     {{"out", x_[0]}});
+    } else {
+        embed.submit(*stream_,
+                     {{"sequence_bounds", bounds}, {"px", px_}, {"w_patch", w("patch_embed.proj.weight")},
+                      {"b_patch", w("patch_embed.proj.bias")}, {"pos", pos_}},
+                     {{"out", x_[0]}});
+    }
     auto merger = [&](Model &m, const std::string &p, const Buf &x, const Buf &out) {
         m.submit(*stream_,
                  {{"sequence_bounds", bounds}, {"x", x}, {"norm_w", w(p + "norm.weight")}, {"norm_b", w(p + "norm.bias")},

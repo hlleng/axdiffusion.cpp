@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
@@ -107,6 +108,62 @@ SolVae::SolVae(const ModelDir &dir, const SolVaeWeights &w) : dir_(dir), w_(w) {
 
 SolVae::~SolVae() = default;
 
+bool SolVae::has_kernel(const char *purpose,
+                        const std::vector<std::pair<std::string, std::vector<int64_t>>> &in) const {
+    for (const auto &k : kernels_) {
+        if (k.entry.purpose != purpose) continue;
+        bool ok = true;
+        for (const auto &[name, shape] : in) {
+            auto *s = k.entry.input(name);
+            if (!s || *s != shape) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+bool SolVae::has_kernels_for(int T, int H, int W) const {
+    if (T <= 0 || H <= 0 || W <= 0 || kernels_.empty()) return false;
+    const auto g = vhost::build_sol_geometry(T, H, W);
+    if (!has_kernel("sol-embed", {{"latent_tokens", {1, vhost::kSolBandRows, 24}}})) return false;
+    if (!has_kernel("sol-embed-globals", {{"register_tokens", {4, vhost::kSolHidden}}})) return false;
+    const int HW = H * W;
+    for (int block = 0; block < g.nb; ++block) {
+        const int real = g.real_rows[block];
+        const int n_lat = (g.starts[block + 1] - g.starts[block] - vhost::kSolGlobal) / HW;
+        if (!has_kernel("sol-final", {{"hidden", {1, n_lat * HW, vhost::kSolHidden}}})) return false;
+        if (!has_kernel("sol-global", {{"q_all", {g.ring_rows, vhost::kSolHeads, vhost::kSolHeadDim}},
+                                       {"k_slot", {real, vhost::kSolHeads, vhost::kSolHeadDim}},
+                                       {"q_idx", {5}}}))
+            return false;
+        for (int start = 0; start < real; start += vhost::kSolBandRows) {
+            const int rows = std::min(vhost::kSolBandRows, real - start);
+            if (!has_kernel("sol-attn-proj", {{"hidden", {1, rows, vhost::kSolHidden}},
+                                              {"q_slot", {rows, vhost::kSolHeads, vhost::kSolHeadDim}},
+                                              {"k_slot", {rows, vhost::kSolHeads, vhost::kSolHeadDim}},
+                                              {"cos", {rows, 24}},
+                                              {"sin", {rows, 24}}}))
+                return false;
+            if (!has_kernel("sol-post", {{"hidden", {1, rows, vhost::kSolHidden}}, {"perm", {rows}}})) return false;
+            if (!has_kernel("sol-ffn", {{"hidden", {1, rows, vhost::kSolHidden}}})) return false;
+        }
+    }
+    for (const auto &sh : g.shifts) {
+        for (const auto &step : sh.windows_at) {
+            for (const auto &batch : step) {
+                if (!has_kernel("sol-window", {{"q_all", {g.ring_rows, vhost::kSolHeads, vhost::kSolHeadDim}},
+                                               {"q_idx", {int(batch.q_idx.size())}},
+                                               {"kv_idx", {int(batch.kv_idx.size())}}}))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+
 Model &SolVae::model(const char *purpose,
                      const std::vector<std::pair<std::string, std::vector<int64_t>>> &in) {
     const std::string key = std::string(purpose) + "/" + shape_key(in);
@@ -131,6 +188,9 @@ Model &SolVae::model(const char *purpose,
 
 SolVae::Workspace &SolVae::workspace(int T, int H, int W) {
     const std::string key = std::to_string(T) + "x" + std::to_string(H) + "x" + std::to_string(W);
+    // Keep only the active (T,H,W) workspace resident in CMM, matching VideoDit::shape().
+    for (auto it = workspaces_.begin(); it != workspaces_.end();)
+        it = (it->first == key) ? std::next(it) : workspaces_.erase(it);
     auto it = workspaces_.find(key);
     if (it != workspaces_.end()) return *it->second;
     auto ws = std::make_unique<Workspace>();
@@ -175,6 +235,79 @@ SolVae::Workspace &SolVae::workspace(int T, int H, int W) {
 
 SolVideo SolVae::decode(const std::vector<float> &latent, int T, int H, int W, Timing &timing,
                         Progress *progress, const char *stage) {
+    if (int(latent.size()) != 24 * T * H * W) fail("Sol VAE latent shape mismatch");
+    int max_single_t = 72;  // 10s (T=72) fits cleanly in a single exact seam-free pass
+    if (const char *env = std::getenv("AXD_SOL_MAX_SINGLE_T")) {
+        const int v = std::atoi(env);
+        if (v >= 22) max_single_t = v;
+    }
+    if (T > max_single_t && T % vhost::kSolBlock == 2 && has_kernels_for(37, H, W)) {
+        return decode_tiled(latent, T, H, W, timing, progress, stage, 37, 2);
+    }
+    return decode_single(latent, T, H, W, timing, progress, stage, true);
+}
+
+SolVideo SolVae::decode_tiled(const std::vector<float> &latent, int T, int H, int W, Timing &timing,
+                              Progress *progress, const char *stage, int window_t, int overlap_blocks) {
+    if (int(latent.size()) != 24 * T * H * W) fail("Sol VAE latent shape mismatch");
+    const auto plan = vhost::sol_temporal_window_plan(T, window_t, overlap_blocks);
+    if (plan.size() == 1) return decode_single(latent, T, H, W, timing, progress, stage, true);
+
+    const double t_all = now_s();
+    timing = Timing{};
+    SolVideo out;
+    out.frames = vhost::decoded_frame_count(T);
+    out.width = W * 16;
+    out.height = H * 16;
+    const size_t frame_bytes = size_t(out.height) * out.width * 3;
+    out.rgb.assign(size_t(out.frames) * frame_bytes, 0);
+
+    const size_t hw = size_t(H) * W;
+    AXD_LOG("Sol VAE tiled decode: T=%d (%d frames) in %zu windows of T=%d (overlap %d blocks)", T, out.frames,
+            plan.size(), window_t, overlap_blocks);
+    for (size_t wi = 0; wi < plan.size(); ++wi) {
+        if (progress && progress->cancel) throw Cancelled();
+        const auto &w = plan[wi];
+        std::vector<float> sub_lat(size_t(24) * w.lat_len * hw);
+        for (int c = 0; c < 24; ++c) {
+            std::copy_n(&latent[(size_t(c) * T + w.lat_start) * hw], size_t(w.lat_len) * hw,
+                        &sub_lat[size_t(c) * w.lat_len * hw]);
+        }
+        Timing wt;
+        auto chunk = decode_single(sub_lat, w.lat_len, H, W, wt, progress, stage, false);
+        timing.embed += wt.embed;
+        timing.layers += wt.layers;
+        timing.final += wt.final;
+        if (chunk.width != out.width || chunk.height != out.height || w.keep_local_end > chunk.frames)
+            fail("Sol VAE tiled decode: window frame geometry mismatch");
+        for (int lf = w.keep_local_start; lf < w.keep_local_end; ++lf) {
+            const int af = w.frame_start + lf;
+            if (af < 0 || af >= out.frames) fail("Sol VAE tiled decode: absolute frame index out of range");
+            const uint8_t *src = &chunk.rgb[size_t(lf) * frame_bytes];
+            uint8_t *dst = &out.rgb[size_t(af) * frame_bytes];
+            const int fade_idx = lf - w.keep_local_start;
+            if (fade_idx < w.fade_frames) {
+                const double alpha = vhost::sol_crossfade_weight(fade_idx, w.fade_frames);
+                const double beta = 1.0 - alpha;
+                for (size_t i = 0; i < frame_bytes; ++i) {
+                    const double blended = beta * double(dst[i]) + alpha * double(src[i]);
+                    dst[i] = uint8_t(std::clamp(int(std::lround(blended)), 0, 255));
+                }
+            } else {
+                std::memcpy(dst, src, frame_bytes);
+            }
+        }
+    }
+    timing.total = now_s() - t_all;
+    if (!debug_dump_dir().empty()) {
+        write_safetensors(debug_dump_dir() + "/sol_frames.safetensors",
+                          {{"frames", "U8", {out.frames, out.height, out.width, 3}, out.rgb.data(), out.rgb.size()}});
+    }
+    return out;
+}
+
+SolVideo SolVae::decode_single(const std::vector<float> &latent, int T, int H, int W, Timing &timing,
+                               Progress *progress, const char *stage, bool allow_dump) {
     if (int(latent.size()) != 24 * T * H * W) fail("Sol VAE latent shape mismatch");
     const double t_all = now_s();
     auto &ws = workspace(T, H, W);
@@ -348,7 +481,7 @@ SolVideo SolVae::decode(const std::vector<float> &latent, int T, int H, int W, T
     }
     timing.final = now_s() - t0;
     timing.total = now_s() - t_all;
-    if (!debug_dump_dir().empty()) {
+    if (allow_dump && !debug_dump_dir().empty()) {
         write_safetensors(debug_dump_dir() + "/sol_frames.safetensors",
                           {{"frames", "U8", {v.frames, v.height, v.width, 3}, v.rgb.data(), v.rgb.size()}});
     }

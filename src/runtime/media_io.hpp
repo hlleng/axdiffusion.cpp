@@ -33,4 +33,23 @@ MediaOutput write_video_media(const std::string &out_path, const Video &video, c
 // classify that path instead.
 std::string preferred_video_content_type();
 
+// Load a reference audio file (.wav/.mp3/.flac/...) as interleaved float32 samples at
+// target_sample_rate (default 32 kHz) and target_channels (default stereo).
+// Reads RIFF/WAVE natively when possible and uses ffmpeg for other formats/resampling.
+Audio load_audio(const std::string &path, int target_sample_rate = 32000, int target_channels = 2);
+
+// Decode reference audio from raw file bytes in memory (e.g. HTTP data URI / base64).
+Audio decode_audio_bytes(const std::string &bytes, const std::string &ext_hint = ".wav",
+                         int target_sample_rate = 32000, int target_channels = 2);
+
+// Load a reference video file (.mp4/.avi/.mov/...) via ffmpeg into RGB24 frames at target_fps
+// (default 24 fps), optionally extracting its embedded audio track at 32 kHz stereo float32
+// into Video::audio.
+Video load_video(const std::string &path, int target_fps = 24, bool load_audio_track = true,
+                 int max_frames = 365);
+
+// Decode reference video from raw file bytes in memory (e.g. HTTP data URI / base64).
+Video decode_video_bytes(const std::string &bytes, const std::string &ext_hint = ".mp4",
+                         int target_fps = 24, bool load_audio_track = true, int max_frames = 365);
+
 }  // namespace axd

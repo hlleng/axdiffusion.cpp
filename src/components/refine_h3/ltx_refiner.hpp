@@ -53,12 +53,15 @@ public:
     ~LtxRefiner();
     // latent: LTX-normalized [128,T,H,W] from the adapter; returns the refined latent in the same layout. With
     // keep_first_frame, frame 0 is kept as given and conditions the others (an image-conditioned video whose first
-    // frame is already final); otherwise every frame is refined. The block stream of `w` must have been started.
-    // `sigmas` is the descending noise schedule, ending at 0; the refiner starts from the latent noised to sigmas[0]
-    // and takes one Euler step per pair. At most three steps (one sparse attention threshold kernel per step).
+    // frame is already final); otherwise every frame is refined. An empty `sigmas` uses the default 3-step schedule.
+    // The block stream of `w` must have been started.
     std::vector<float> run(const std::vector<float> &latent, int T, int H, int W, uint64_t seed, bool keep_first_frame,
                            const std::vector<float> &sigmas, Timing &timing, Progress *progress = nullptr,
                            const char *stage = "refine");
+    std::vector<float> run(const std::vector<float> &latent, int T, int H, int W, uint64_t seed, bool keep_first_frame,
+                           Timing &timing, Progress *progress = nullptr, const char *stage = "refine") {
+        return run(latent, T, H, W, seed, keep_first_frame, {}, timing, progress, stage);
+    }
 
 private:
     struct Ada;

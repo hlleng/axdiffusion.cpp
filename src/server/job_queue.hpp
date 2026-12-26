@@ -20,6 +20,8 @@ const char *job_state_name(JobState s);
 
 struct Job {
     std::string id;
+    std::string batch_id;   // non-empty for lockstep multi-seed batch child jobs
+    int batch_index = -1;   // 0..K-1 within batch, -1 for single-seed jobs
     Request request;
     Progress progress;
     // guarded by JobQueue's mutex
@@ -43,11 +45,17 @@ struct QueueEntry {
     double start_in_s = 0; // estimated wait until it starts (0 for the running job)
 };
 
+struct BatchSubmission {
+    std::string batch_id;
+    std::vector<std::shared_ptr<Job>> jobs;
+};
+
 class JobQueue {
 public:
     explicit JobQueue(ModelPlugin &model, size_t keep_finished = 64);
     ~JobQueue();
     std::shared_ptr<Job> submit(Request req);
+    BatchSubmission submit_batch(Request req, const std::vector<uint64_t> &seeds);
     std::shared_ptr<Job> find(const std::string &id);
     bool cancel(const std::string &id);
     // Blocks until the job leaves queued/running. Returns false on timeout.
@@ -75,13 +83,25 @@ public:
     void shutdown();
 
 private:
+    struct BatchWork {
+        std::string batch_id;
+        Request request;
+        std::vector<std::shared_ptr<Job>> children;
+        std::shared_ptr<Progress> progress;
+    };
+    struct QueueItem {
+        std::shared_ptr<Job> single;
+        std::shared_ptr<BatchWork> batch;
+    };
     void worker();
+    void prune_finished_locked();
     ModelPlugin &model_;
     size_t keep_;
     mutable std::mutex mu_;
     std::condition_variable cv_, done_cv_;
-    std::deque<std::shared_ptr<Job>> queue_;
+    std::deque<QueueItem> queue_;
     std::map<std::string, std::shared_ptr<Job>> jobs_;
+    std::map<std::string, std::shared_ptr<BatchWork>> batches_;
     std::deque<std::string> finished_order_;
     std::map<const Job *, uint64_t> updates_;
     bool stop_ = false;
@@ -90,9 +110,11 @@ private:
     double mean_s_ = 0;
     int mean_n_ = 0;
     std::shared_ptr<Job> running_;
+    std::shared_ptr<BatchWork> running_batch_;
     std::atomic<size_t> cmm_used_{0}, cmm_total_{0};
     void sample_cmm();
     uint64_t next_id_ = 1;
+    uint64_t next_batch_id_ = 1;
     std::thread thread_;
 };
 

@@ -43,21 +43,24 @@ void register_web(httplib::Server &srv, ServerContext &ctx) {
                                    {"height", p.height},
                                    {"duration_seconds", p.duration_seconds},
                                    {"ready", true}});
-        res.set_content(nlohmann::json{{"status", "ok"},
-                                       {"model", ctx.model_name},
-                                       {"arch", info.arch},
-                                       {"tasks", tasks},
-                                       {"sizes", sizes},
-                                       {"presets", presets},
-                                       {"lora", info.lora},
-                                       {"refine", {{"steps", info.refine_steps}, {"min_pixels", info.refine_min_pixels}}},
-                                       {"max_references", info.max_references},
-                                       {"load_s", ctx.model.load_seconds()},
-                                       {"requests", ctx.queue.served()},
-                                       {"queued", ctx.queue.pending()},
-                                       {"cmm_used_gib", used / 1073741824.0}}
-                            .dump(),
-                        "application/json");
+        nlohmann::json health = {{"status", "ok"},
+                                 {"model", ctx.model_name},
+                                 {"arch", info.arch},
+                                 {"tasks", tasks},
+                                 {"sizes", sizes},
+                                 {"presets", presets},
+                                 {"lora", info.lora},
+                                 {"refine", {{"steps", info.refine_steps}, {"min_pixels", info.refine_min_pixels}}},
+                                 {"max_references", info.max_references},
+                                 {"load_s", ctx.model.load_seconds()},
+                                 {"requests", ctx.queue.served()},
+                                 {"queued", ctx.queue.pending()},
+                                 {"cmm_used_gib", used / 1073741824.0}};
+        if (info.multi_seed) health["multi_seed"] = true;
+        if (info.stop_step) health["stop_step"] = true;
+        if (info.embedding_cache) health["embedding_cache"] = true;
+        if (!info.seed_modes.empty()) health["seed_modes"] = info.seed_modes;
+        res.set_content(health.dump(), "application/json");
     });
 }
 

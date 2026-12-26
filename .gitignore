@@ -1,4 +1,5 @@
 build/
+build-*/
 build-host/
 build-aarch64/
 build-native/

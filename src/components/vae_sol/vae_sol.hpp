@@ -38,13 +38,27 @@ public:
     SolVae(const ModelDir &dir, const SolVaeWeights &w);
     ~SolVae();
     // latent is normalized [24,T,H,W] (the form produced by the DiT).
+    // Decodes directly in a single pass when T <= 72 (T % 5 == 2) — zero temporal seams and exact
+    // kernel compatibility with compiled sol_22/sol_37 kernels — and automatically falls back to
+    // overlap-tiled decoding for ultra-long sequences (T > 72).
     SolVideo decode(const std::vector<float> &latent, int T, int H, int W, Timing &timing,
                     Progress *progress = nullptr, const char *stage = "vae");
+    // Overlap-tiled temporal Sol VAE decoding using aligned `window_t` (default 37) windows with
+    // smooth cosine crossfade over interior overlap frames (bounded CMM for arbitrarily long T).
+    SolVideo decode_tiled(const std::vector<float> &latent, int T, int H, int W, Timing &timing,
+                          Progress *progress = nullptr, const char *stage = "vae",
+                          int window_t = 37, int overlap_blocks = 2);
+    // Returns true iff every Sol kernel signature required by build_sol_geometry(T, H, W) is
+    // present in the model directory's manifest.
+    bool has_kernels_for(int T, int H, int W) const;
     int max_band_rows() const { return vhost::kSolBandRows; }
 
 private:
     struct Kernel;
     struct Workspace;
+    bool has_kernel(const char *purpose, const std::vector<std::pair<std::string, std::vector<int64_t>>> &in) const;
+    SolVideo decode_single(const std::vector<float> &latent, int T, int H, int W, Timing &timing,
+                           Progress *progress, const char *stage, bool allow_dump);
     Model &model(const char *purpose, const std::vector<std::pair<std::string, std::vector<int64_t>>> &in);
     Workspace &workspace(int T, int H, int W);
     const ModelDir &dir_;

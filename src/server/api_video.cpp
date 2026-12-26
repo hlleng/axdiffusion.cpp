@@ -56,9 +56,16 @@ std::string video_file_stem(const Job &x) {
     char ts[32];
     std::strftime(ts, sizeof(ts), "%Y%m%d-%H%M%S", &tm);
     const int frames = x.request.frames > 0 ? x.request.frames : 3 * kVideoFps;
-    char buf[192];
-    std::snprintf(buf, sizeof(buf), "%s_%s_%dx%d_%ds_seed%llu", task_name(x.request.task), ts, x.request.width,
-                  x.request.height, int(std::lround(double(frames) / kVideoFps)), (unsigned long long)x.request.seed);
+    char buf[224];
+    if (x.batch_index >= 0) {
+        std::snprintf(buf, sizeof(buf), "%s_%s_%dx%d_%ds_seed%llu_b%d", task_name(x.request.task), ts, x.request.width,
+                      x.request.height, int(std::lround(double(frames) / kVideoFps)),
+                      (unsigned long long)x.request.seed, x.batch_index);
+    } else {
+        std::snprintf(buf, sizeof(buf), "%s_%s_%dx%d_%ds_seed%llu", task_name(x.request.task), ts, x.request.width,
+                      x.request.height, int(std::lround(double(frames) / kVideoFps)),
+                      (unsigned long long)x.request.seed);
+    }
     return stem_cache[x.id] = buf;
 }
 
@@ -73,12 +80,12 @@ std::string content_type_for(const std::string &path) {
 // Accepts a data: URI, a base64 payload, or a filesystem path.
 Image image_from_condition(const nlohmann::json &c, const std::string &out_dir) {
     std::string payload;
-    for (const char *k : {"uri", "data", "image", "b64_json"})
+    for (const char *k : {"uri", "data", "path", "image", "b64_json"})
         if (c.contains(k) && c[k].is_string() && !c[k].get<std::string>().empty()) {
             payload = c[k].get<std::string>();
             break;
         }
-    if (payload.empty()) fail("image condition needs a uri/data/image string");
+    if (payload.empty()) fail("image condition needs a uri/data/path/image string");
     if (payload.rfind("data:", 0) == 0) return decode_image(base64_decode(payload));
     if (payload.find("base64,") != std::string::npos && payload.size() > 128)
         return decode_image(base64_decode(payload));
@@ -88,6 +95,62 @@ Image image_from_condition(const nlohmann::json &c, const std::string &out_dir) 
         return decode_image(base64_decode(payload));  // last resort: raw base64
     if (!std::filesystem::exists(p)) p = out_dir + "/" + p;
     return load_image(p);
+}
+
+std::string ext_from_data_uri(const std::string &uri, const std::string &fallback) {
+    if (uri.rfind("data:", 0) != 0) return fallback;
+    const auto semi = uri.find(';');
+    const auto comma = uri.find(',');
+    const size_t end = std::min(semi, comma);
+    if (end == std::string::npos || end <= 5) return fallback;
+    const std::string mime = uri.substr(5, end - 5);
+    if (mime == "video/mp4") return ".mp4";
+    if (mime == "video/x-msvideo" || mime == "video/avi") return ".avi";
+    if (mime == "video/quicktime") return ".mov";
+    if (mime == "video/webm") return ".webm";
+    if (mime == "audio/wav" || mime == "audio/x-wav" || mime == "audio/wave") return ".wav";
+    if (mime == "audio/mpeg" || mime == "audio/mp3") return ".mp3";
+    if (mime == "audio/flac" || mime == "audio/x-flac") return ".flac";
+    if (mime == "audio/ogg") return ".ogg";
+    if (mime == "audio/mp4" || mime == "audio/aac") return ".m4a";
+    return fallback;
+}
+
+Video video_from_condition(const nlohmann::json &c, const std::string &out_dir, bool include_audio) {
+    std::string payload;
+    for (const char *k : {"uri", "data", "path", "video"})
+        if (c.contains(k) && c[k].is_string() && !c[k].get<std::string>().empty()) {
+            payload = c[k].get<std::string>();
+            break;
+        }
+    if (payload.empty()) fail("video condition needs a uri/data/path/video string");
+    if (payload.rfind("data:", 0) == 0 || (payload.find("base64,") != std::string::npos && payload.size() > 128))
+        return decode_video_bytes(base64_decode(payload), ext_from_data_uri(payload, ".mp4"), kVideoFps, include_audio);
+    std::string p = payload;
+    if (p.rfind("file://", 0) == 0) p = p.substr(7);
+    if (!std::filesystem::exists(p) && std::filesystem::exists(out_dir + "/" + p)) p = out_dir + "/" + p;
+    if (std::filesystem::exists(p)) return load_video(p, kVideoFps, include_audio);
+    // Reject obvious missing filesystem paths instead of attempting raw base64 decode on them.
+    if (p.find('/') != std::string::npos || p.size() < 64) fail("reference video file not found: " + p);
+    return decode_video_bytes(base64_decode(payload), ".mp4", kVideoFps, include_audio);
+}
+
+Audio audio_from_condition(const nlohmann::json &c, const std::string &out_dir) {
+    std::string payload;
+    for (const char *k : {"uri", "data", "path", "audio"})
+        if (c.contains(k) && c[k].is_string() && !c[k].get<std::string>().empty()) {
+            payload = c[k].get<std::string>();
+            break;
+        }
+    if (payload.empty()) fail("audio condition needs a uri/data/path/audio string");
+    if (payload.rfind("data:", 0) == 0 || (payload.find("base64,") != std::string::npos && payload.size() > 128))
+        return decode_audio_bytes(base64_decode(payload), ext_from_data_uri(payload, ".wav"), 32000, 2);
+    std::string p = payload;
+    if (p.rfind("file://", 0) == 0) p = p.substr(7);
+    if (!std::filesystem::exists(p) && std::filesystem::exists(out_dir + "/" + p)) p = out_dir + "/" + p;
+    if (std::filesystem::exists(p)) return load_audio(p, 32000, 2);
+    if (p.find('/') != std::string::npos || p.size() < 64) fail("reference audio file not found: " + p);
+    return decode_audio_bytes(base64_decode(payload), ".wav", 32000, 2);
 }
 
 // Map a duration to the model's aligned frame count.  The model aligns again; doing it here lets us
@@ -162,6 +225,19 @@ nlohmann::json video_json(ServerContext &ctx, const std::shared_ptr<Job> &job, b
              {"seconds", seconds},
              {"quality", "standard"},
              {"seed", x.request.seed}};
+        if (!x.batch_id.empty()) {
+            j["batch_id"] = x.batch_id;
+            j["batch_index"] = x.batch_index;
+        }
+        if (x.request.stop_step > 0) j["stop_step"] = x.request.stop_step;
+        if (x.request.steps > 0) j["steps"] = x.request.steps;
+        if (x.request.single_stage) j["single_stage"] = true;
+        if (!x.request.loras.empty()) {
+            nlohmann::json la = nlohmann::json::array();
+            for (const auto &l : x.request.loras) la.push_back({{"name", l.name}, {"scale", l.scale}});
+            j["loras"] = la;
+        }
+        if (x.request.seed_mode != SeedMode::native) j["seed_mode"] = seed_mode_name(x.request.seed_mode);
         if (x.started > 0) j["started_at"] = wall(x.started);
         if (x.finished > 0) j["completed_at"] = wall(x.finished);
         if (x.started > 0) {
@@ -247,8 +323,67 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             if (r.prompt.empty()) return json_error(res, 400, "prompt is required");
             r.seed = resolve_seed(b.value("seed", int64_t(-1)));
             r.steps = b.value("steps", 0);
-            if (r.steps != 0 && r.steps != 4 && r.steps != 8)
-                return json_error(res, 400, "steps must be 4 or 8");
+            if (r.steps != 0 && (r.steps < 1 || r.steps > 50))
+                return json_error(res, 400, "steps must be between 1 and 50");
+            if (b.contains("loras") && !b["loras"].is_null()) {
+                r.loras = loras_from_json(b["loras"]);
+                if (!r.loras.empty() && !info.lora)
+                    return json_error(res, 400, "the loaded model does not support video LoRAs");
+            }
+            if (b.contains("single_stage") && !b["single_stage"].is_null()) {
+                if (!b["single_stage"].is_boolean())
+                    return json_error(res, 400, "single_stage must be a boolean");
+                r.single_stage = b["single_stage"].get<bool>();
+            } else if (b.contains("two_stage") && !b["two_stage"].is_null()) {
+                if (!b["two_stage"].is_boolean())
+                    return json_error(res, 400, "two_stage must be a boolean");
+                r.single_stage = !b["two_stage"].get<bool>();
+            }
+            const int eff_steps = r.steps ? r.steps : 4;
+            if (b.contains("stop_step") && !b["stop_step"].is_null()) {
+                if (!b["stop_step"].is_number_integer() || b["stop_step"].is_boolean())
+                    return json_error(res, 400, "stop_step must be an integer");
+                r.stop_step = b["stop_step"].get<int>();
+                if (r.stop_step < 0 || r.stop_step > eff_steps)
+                    return json_error(res, 400, "stop_step must be between 0 and steps");
+            }
+            if (b.contains("seed_mode") && !b["seed_mode"].is_null()) {
+                if (!b["seed_mode"].is_string())
+                    return json_error(res, 400, "seed_mode must be a string (native or pyramid)");
+                if (!parse_seed_mode(b["seed_mode"].get<std::string>(), r.seed_mode))
+                    return json_error(res, 400, "seed_mode must be native or pyramid");
+            }
+            const bool has_seeds = b.contains("seeds") && !b["seeds"].is_null();
+            const bool has_n = b.contains("n") && !b["n"].is_null();
+            std::vector<uint64_t> batch_seeds;
+            if (has_seeds) {
+                if (!b["seeds"].is_array() || b["seeds"].empty() || b["seeds"].size() > 8)
+                    return json_error(res, 400, "seeds must be a non-empty array of 1 to 8 non-negative integers");
+                batch_seeds.reserve(b["seeds"].size());
+                for (const auto &s : b["seeds"]) {
+                    if (s.is_boolean() || (!s.is_number_integer() && !s.is_number_unsigned()))
+                        return json_error(res, 400, "each entry in seeds must be a non-negative integer");
+                    if (s.is_number_integer() && s.get<int64_t>() < 0)
+                        return json_error(res, 400, "each entry in seeds must be a non-negative integer");
+                    batch_seeds.push_back(s.get<uint64_t>());
+                }
+                if (has_n) {
+                    if (b["n"].is_boolean() || !b["n"].is_number_integer())
+                        return json_error(res, 400, "n must be an integer between 1 and 8");
+                    const int n_val = b["n"].get<int>();
+                    if (n_val != int(batch_seeds.size()))
+                        return json_error(res, 400, "n must match seeds length");
+                }
+            } else if (has_n) {
+                if (b["n"].is_boolean() || !b["n"].is_number_integer())
+                    return json_error(res, 400, "n must be an integer between 1 and 8");
+                const int n_val = b["n"].get<int>();
+                if (n_val < 1 || n_val > 8) return json_error(res, 400, "n must be between 1 and 8");
+                batch_seeds.reserve(size_t(n_val));
+                for (int i = 0; i < n_val; ++i) batch_seeds.push_back(r.seed + uint64_t(i));
+            }
+            if ((has_seeds || has_n) && !info.multi_seed)
+                return json_error(res, 400, "the loaded model does not support multi-seed batching");
 
             // target {short_edge, aspect_ratio, duration_seconds}.  Canvas math follows upstream adapt_shape_v1;
             // which canvases can actually run is decided by the model's presets (Sol decoder kernels).
@@ -261,27 +396,25 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             if (aspect != "auto" && std::find(ratios.begin(), ratios.end(), aspect) == ratios.end())
                 return json_error(res, 400, "aspect_ratio must be auto, 21:9, 16:9, 4:3, 1:1, 3:4 or 9:16");
             double duration = target.value("duration_seconds", 3.0);
-            if (duration != 3.0 && duration != 5.0 && duration != 15.0)
-                return json_error(res, 400, "duration_seconds must be 3, 5 or 15");
+            if (duration != 3.0 && duration != 5.0 && duration != 6.0 && duration != 8.0 && duration != 10.0 &&
+                duration != 15.0)
+                return json_error(res, 400, "duration_seconds must be 3, 5, 6, 8, 10 or 15");
             r.frames = frames_for_duration(duration);
             r.fps = float(kVideoFps);
 
             // conditions: img2video takes keyframes with frame_index 0 (first, the default) and/or -1 (last);
-            // ref2video consumes all role=reference images in array order.
+            // ref2video consumes role=reference images, videos, and audios in exact array order.
             std::vector<std::pair<int, Image>> keyframes;
             if (b.contains("conditions") && b["conditions"].is_array()) {
                 for (auto &c : b["conditions"]) {
                     const std::string type = c.value("type", std::string("image"));
                     const std::string role = c.value(
                         "role", std::string(r.task == Task::ref2video ? "reference" : "keyframe"));
-                    if (type != "image") continue;
-                    // Keep the old img2video alias: either keyframe or reference
-                    // used to denote its single first frame.  Ref2VA needs the
-                    // explicit reference role.
-                    if (r.task == Task::img2video && role != "keyframe" && role != "reference") continue;
-                    if (r.task == Task::ref2video && role != "reference") continue;
-                    if (r.task != Task::img2video && r.task != Task::ref2video) continue;
                     if (r.task == Task::img2video) {
+                        if (type != "image") continue;
+                        // Keep the old img2video alias: either keyframe or reference
+                        // used to denote its single first frame.
+                        if (role != "keyframe" && role != "reference") continue;
                         const int fi = c.contains("frame_index") ? c["frame_index"].get<int>() : 0;
                         if (fi != 0 && fi != -1)
                             return json_error(res, 400, "img2video frame_index must be 0 (first frame) or -1 (last frame)");
@@ -290,7 +423,22 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
                         keyframes.emplace_back(fi, image_from_condition(c, ctx.out_dir));
                         continue;
                     }
-                    r.images.push_back(image_from_condition(c, ctx.out_dir));
+                    if (r.task != Task::ref2video) continue;
+                    if (role != "reference") continue;
+                    if (type == "image") {
+                        r.images.push_back(image_from_condition(c, ctx.out_dir));
+                        r.ref_items.push_back({RefKind::image, r.images.size() - 1, false});
+                    } else if (type == "video") {
+                        const bool inc_audio = c.value("include_audio", true);
+                        r.videos.push_back(video_from_condition(c, ctx.out_dir, inc_audio));
+                        r.ref_items.push_back({RefKind::video, r.videos.size() - 1, inc_audio});
+                    } else if (type == "audio") {
+                        r.audios.push_back(audio_from_condition(c, ctx.out_dir));
+                        r.ref_items.push_back({RefKind::audio, r.audios.size() - 1, false});
+                    } else {
+                        return json_error(res, 400,
+                                          "unsupported condition type '" + type + "' (use image, video, or audio)");
+                    }
                 }
             }
             std::sort(keyframes.begin(), keyframes.end(), [](auto &a, auto &b) { return a.first > b.first; });
@@ -302,13 +450,18 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             if (r.images.empty() && b.contains("input_reference") && b["input_reference"].is_string()) {
                 nlohmann::json c = {{"uri", b["input_reference"]}};
                 r.images.push_back(image_from_condition(c, ctx.out_dir));
+                if (r.task == Task::ref2video) r.ref_items.push_back({RefKind::image, r.images.size() - 1, false});
             }
             if (r.task == Task::img2video && r.images.empty())
                 return json_error(res, 400, "img2video needs a first-frame (frame_index 0) or last-frame (frame_index -1) image in conditions");
-            if (r.task == Task::ref2video && r.images.empty())
-                return json_error(res, 400, "ref2video needs one to three reference images in conditions");
+            if (r.task == Task::ref2video && r.images.empty() && r.videos.empty() && r.audios.empty())
+                return json_error(res, 400, "ref2video needs at least one reference (image, video, or audio) in conditions");
             if (r.task == Task::ref2video && r.images.size() > 3)
                 return json_error(res, 400, "ref2video accepts at most three reference images");
+            if (r.task == Task::ref2video && r.videos.size() > 3)
+                return json_error(res, 400, "ref2video accepts at most three reference videos");
+            if (r.task == Task::ref2video && r.audios.size() > 3)
+                return json_error(res, 400, "ref2video accepts at most three reference audios");
 
             // auto: txt2video/ref2video use 16:9 (upstream task default); img2video at 768 follows the keyframe,
             // snapped to the closest listed ratio because decoder kernels exist only for those canvases.  The
@@ -324,18 +477,37 @@ void register_videos(httplib::Server &srv, ServerContext &ctx) {
             r.height = canvas[1];
             {
                 bool ready = false;
-                for (const auto &p : info.presets)
-                    if (p.width == r.width && p.height == r.height && p.duration_seconds == duration && p.ready) ready = true;
-                if (!ready)
+                std::string reason;
+                for (const auto &p : info.presets) {
+                    if (p.width == r.width && p.height == r.height && p.duration_seconds == duration) {
+                        if (p.ready) {
+                            ready = true;
+                            break;
+                        }
+                        if (!p.reason.empty()) reason = p.reason;
+                    }
+                }
+                if (!ready) {
+                    if (!reason.empty()) return json_error(res, 400, reason);
                     return json_error(res, 400,
                                       "no decoder kernels for " + std::to_string(r.width) + "x" +
                                           std::to_string(r.height) + " " + std::to_string(int(duration)) +
                                           " s in this model directory (see GET /health presets)");
+                }
             }
 
-            auto job = ctx.queue.submit(std::move(r));
-            res.status = 202;
-            res.set_content(video_json(ctx, job, false).dump(), "application/json");
+            if (has_seeds || has_n) {
+                auto sub = ctx.queue.submit_batch(std::move(r), batch_seeds);
+                nlohmann::json data = nlohmann::json::array();
+                for (const auto &job : sub.jobs) data.push_back(video_json(ctx, job, false));
+                res.status = 202;
+                res.set_content(nlohmann::json{{"object", "list"}, {"batch_id", sub.batch_id}, {"data", data}}.dump(),
+                                "application/json");
+            } else {
+                auto job = ctx.queue.submit(std::move(r));
+                res.status = 202;
+                res.set_content(video_json(ctx, job, false).dump(), "application/json");
+            }
         } catch (const std::exception &e) {
             json_error(res, 400, e.what());
         }

@@ -26,6 +26,7 @@ struct SizePreset {
     int width = 0, height = 0;
     double duration_seconds = 0;
     bool ready = false;
+    std::string reason;  // optional diagnostic when ready == false (e.g. DiT sequence cap)
 };
 
 struct ModelInfo {
@@ -39,6 +40,10 @@ struct ModelInfo {
     bool lora = false;
     std::vector<int> refine_steps;          // accepted Request::refine_steps values other than 0 (empty: no refine)
     long refine_min_pixels = 0;             // smallest width*height a refine request may ask for
+    bool multi_seed = false;                // lockstep multi-seed batching in POST /v1/videos
+    bool stop_step = false;                 // early-stop Euler preview in POST /v1/videos
+    bool embedding_cache = false;           // host-RAM prompt + keyframe embedding LRU cache
+    std::vector<std::string> seed_modes;    // e.g. {"native", "pyramid"}
 };
 
 // How much of a prompt the model will read for a given request shape.
@@ -54,6 +59,26 @@ public:
     virtual ModelInfo info() const = 0;
     // Runs one request on the calling thread (which must own the NPU, see Runtime::bind_thread).
     virtual Result run(const Request &req, Progress &progress) = 0;
+    // Runs a multi-seed batch in lockstep (default fallback: sequential run() per seed).
+    // When `on_item_done` is set, each completed item is moved into it immediately as it finishes
+    // and the returned vector is empty; otherwise returns all K results.
+    virtual std::vector<Result> run_batch(
+        const Request &req, Progress &progress,
+        const std::function<void(size_t index, Result &&result)> &on_item_done = {}) {
+        const std::vector<uint64_t> seeds = req.seeds.empty() ? std::vector<uint64_t>{req.seed} : req.seeds;
+        std::vector<Result> out;
+        if (!on_item_done) out.reserve(seeds.size());
+        for (size_t i = 0; i < seeds.size(); ++i) {
+            if (progress.cancel) throw Cancelled();
+            Request one = req;
+            one.seed = seeds[i];
+            one.seeds.clear();
+            Result r = run(one, progress);
+            if (on_item_done) on_item_done(i, std::move(r));
+            else out.push_back(std::move(r));
+        }
+        return out;
+    }
     // Thread-safe, does not touch the NPU. reference_sizes are {width, height} of the edit references (empty: txt2img).
     virtual PromptBudget prompt_budget(const std::string &prompt, int width, int height,
                                        const std::vector<std::array<int, 2>> &reference_sizes) const = 0;

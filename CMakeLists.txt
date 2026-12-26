@@ -39,44 +39,44 @@ if(AXD_BUILD_TESTS AND NOT CMAKE_CROSSCOMPILING)
 endif()
 option(AXD_BUILD_APPS "Build axdiffusion-cli and axdiffusion-server" ${AXD_BUILD_APPS_DEFAULT})
 
-file(GLOB AXD_SOURCES CONFIGURE_DEPENDS
-  src/runtime/*.cpp
-  src/components/*/*.cpp
-  src/models/*.cpp
-  src/models/*/*.cpp
-  src/server/*.cpp)
-if(AXD_BACKEND STREQUAL "native")
-  list(FILTER AXD_SOURCES EXCLUDE REGEX "runtime/npu\\.cpp$")
-else()
-  list(FILTER AXD_SOURCES EXCLUDE REGEX "runtime/npu_native\\.cpp$")
-endif()
-add_library(axdcore STATIC ${AXD_SOURCES} third_party/unicode.cpp third_party/unicode-data.cpp)
-target_include_directories(axdcore PUBLIC
-  src/runtime
-  src/components/tokenizer src/components/text_qwen src/components/dit_h3 src/components/lora src/components/vae_image src/components/vision_qwen
-  src/components/video_host src/components/vae_sol src/components/audio_bigvgan src/components/refine_h3
-  src/models src/models/minimax_h3_image src/models/minimax_h3_video src/models/qwen_image21
-  src/server ${CMAKE_BINARY_DIR}/gen
-  third_party)
-if(AXD_BACKEND STREQUAL "native")
-  target_include_directories(axdcore PUBLIC ${AX_SDK_ROOT}/include)
-  target_link_directories(axdcore PUBLIC ${AX_SDK_ROOT}/lib)
-  target_link_libraries(axdcore PUBLIC ax_engine ax_sys pthread ${CMAKE_DL_LIBS})
-  set(AXD_RUNTIME_LIB_DIR "/opt/lib")
-  set(AXD_LINK_LIB_DIR "${AX_SDK_ROOT}/lib")
-else()
-  target_include_directories(axdcore PUBLIC ${AXCL_ROOT}/include)
-  target_link_directories(axdcore PUBLIC ${AXCL_ROOT}/lib)
-  target_link_libraries(axdcore PUBLIC axcl_rt pthread ${CMAKE_DL_LIBS})
-  set(AXD_RUNTIME_LIB_DIR "${AXCL_RUNTIME_DIR}")
-  set(AXD_LINK_LIB_DIR "${AXCL_ROOT}/lib")
-endif()
-if(CMAKE_CROSSCOMPILING)
-  # The SDK libraries depend on other board libraries that only need to resolve on the board.
-  target_link_options(axdcore PUBLIC -Wl,-rpath-link,${AXD_LINK_LIB_DIR} -Wl,--allow-shlib-undefined)
-endif()
-
 if(AXD_BUILD_APPS)
+  file(GLOB AXD_SOURCES CONFIGURE_DEPENDS
+    src/runtime/*.cpp
+    src/components/*/*.cpp
+    src/models/*.cpp
+    src/models/*/*.cpp
+    src/server/*.cpp)
+  if(AXD_BACKEND STREQUAL "native")
+    list(FILTER AXD_SOURCES EXCLUDE REGEX "runtime/npu\\.cpp$")
+  else()
+    list(FILTER AXD_SOURCES EXCLUDE REGEX "runtime/npu_native\\.cpp$")
+  endif()
+  add_library(axdcore STATIC ${AXD_SOURCES} third_party/unicode.cpp third_party/unicode-data.cpp)
+  target_include_directories(axdcore PUBLIC
+    src/runtime
+    src/components/tokenizer src/components/text_qwen src/components/dit_h3 src/components/lora src/components/vae_image src/components/vision_qwen
+    src/components/video_host src/components/vae_sol src/components/audio_bigvgan src/components/refine_h3
+    src/models src/models/minimax_h3_image src/models/minimax_h3_video src/models/qwen_image21
+    src/server ${CMAKE_BINARY_DIR}/gen
+    third_party)
+  if(AXD_BACKEND STREQUAL "native")
+    target_include_directories(axdcore PUBLIC ${AX_SDK_ROOT}/include)
+    target_link_directories(axdcore PUBLIC ${AX_SDK_ROOT}/lib)
+    target_link_libraries(axdcore PUBLIC ax_engine ax_sys pthread ${CMAKE_DL_LIBS})
+    set(AXD_RUNTIME_LIB_DIR "/opt/lib")
+    set(AXD_LINK_LIB_DIR "${AX_SDK_ROOT}/lib")
+  else()
+    target_include_directories(axdcore PUBLIC ${AXCL_ROOT}/include)
+    target_link_directories(axdcore PUBLIC ${AXCL_ROOT}/lib)
+    target_link_libraries(axdcore PUBLIC axcl_rt pthread ${CMAKE_DL_LIBS})
+    set(AXD_RUNTIME_LIB_DIR "${AXCL_RUNTIME_DIR}")
+    set(AXD_LINK_LIB_DIR "${AXCL_ROOT}/lib")
+  endif()
+  if(CMAKE_CROSSCOMPILING)
+    # The SDK libraries depend on other board libraries that only need to resolve on the board.
+    target_link_options(axdcore PUBLIC -Wl,-rpath-link,${AXD_LINK_LIB_DIR} -Wl,--allow-shlib-undefined)
+  endif()
+
   foreach(tool axdiffusion-cli axdiffusion-server)
     string(REPLACE "-" "_" src ${tool})
     add_executable(${tool} tools/${src}.cpp)
@@ -128,15 +128,53 @@ if(AXD_BUILD_TESTS)
   target_link_libraries(qi21_host_tests PRIVATE pthread)
   add_test(NAME qi21_host_math COMMAND qi21_host_tests)
 
-  # Low-memory runtime pieces (arena, layer streaming) against a host stand-in for the NPU wrapper.
+  # Low-memory runtime pieces (arena, layer streaming, lockstep VideoDit, stop_step, SolVae long-shot/tiling, Ref2VA encoders) against a host stand-in for the NPU wrapper.
   add_executable(lowmem_tests
     tests/test_lowmem.cpp
     tests/fake_npu.cpp
     src/runtime/common.cpp
     src/runtime/arena.cpp
+    src/runtime/debug_io.cpp
     src/runtime/direct_io.cpp
-    src/runtime/layer_stream.cpp)
-  target_include_directories(lowmem_tests PRIVATE src/runtime)
+    src/runtime/image_io.cpp
+    src/runtime/layer_stream.cpp
+    src/runtime/media_io.cpp
+    src/runtime/model_dir.cpp
+    src/runtime/random.cpp
+    src/runtime/safetensors.cpp
+    src/runtime/task.cpp
+    src/models/minimax_h3_image/edit_host.cpp
+    src/components/audio_bigvgan/audio_vae_encoder.cpp
+    src/components/vae_image/h3_video_vae_encoder.cpp
+    src/components/video_host/video_host.cpp
+    src/components/dit_h3/h3_video_dit.cpp
+    src/components/lora/video_lora.cpp
+    src/components/vae_sol/vae_sol.cpp)
+  target_include_directories(lowmem_tests PRIVATE
+    src/runtime src/models/minimax_h3_image src/components/audio_bigvgan src/components/vae_image
+    src/components/dit_h3 src/components/lora src/components/vae_sol src/components/video_host third_party)
   target_link_libraries(lowmem_tests PRIVATE pthread)
   add_test(NAME lowmem COMMAND lowmem_tests)
+
+  # Server HTTP API integration test (health flags, single/batch /v1/videos, stop_step, seed_mode, cancellation, caches).
+  add_executable(server_api_tests
+    tests/test_server_api.cpp
+    tests/fake_npu.cpp
+    src/runtime/arena.cpp
+    src/runtime/common.cpp
+    src/runtime/direct_io.cpp
+    src/runtime/image_io.cpp
+    src/runtime/media_io.cpp
+    src/runtime/random.cpp
+    src/runtime/task.cpp
+    src/components/video_host/video_host.cpp
+    src/server/api_jobs.cpp
+    src/server/api_util.cpp
+    src/server/api_video.cpp
+    src/server/api_web.cpp
+    src/server/job_queue.cpp)
+  target_include_directories(server_api_tests PRIVATE
+    src/runtime src/models src/components/video_host src/server ${CMAKE_BINARY_DIR}/gen third_party)
+  target_link_libraries(server_api_tests PRIVATE pthread)
+  add_test(NAME server_api COMMAND server_api_tests)
 endif()

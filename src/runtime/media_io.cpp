@@ -1,9 +1,11 @@
 #include "media_io.hpp"
 
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +13,7 @@
 #include <filesystem>
 #include <unistd.h>
 #include <fstream>
+#include <regex>
 #include <system_error>
 #include <vector>
 
@@ -359,6 +362,340 @@ MediaOutput write_video_media(const std::string &out_path, const Video &video, c
     out.container = out.files.size() > 1 ? "avi+wav" : "avi";
     out.note = "ffmpeg not found or muxing failed; wrote MJPEG AVI and 16-bit PCM WAV";
     return out;
+}
+
+namespace {
+
+uint16_t get_u16_le(const uint8_t *p) { return uint16_t(p[0]) | (uint16_t(p[1]) << 8); }
+uint32_t get_u32_le(const uint8_t *p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+std::string ffprobe_executable(const std::string &ffmpeg) {
+    if (!ffmpeg.empty()) {
+        std::filesystem::path fp(ffmpeg);
+        if (fp.has_parent_path()) {
+            const auto sib = fp.parent_path() / "ffprobe";
+            if (::access(sib.c_str(), X_OK) == 0) return sib.string();
+        }
+    }
+    return command_exists("ffprobe") ? std::string("ffprobe") : std::string();
+}
+
+// Convert interleaved float32 audio to target_sample_rate / target_channels (linear resampler fallback).
+Audio convert_audio_host(const Audio &in, int target_sr, int target_ch) {
+    if (in.channels <= 0 || in.sample_rate <= 0) fail("audio has invalid sample_rate or channels");
+    const size_t in_frames = in.samples.size() / size_t(in.channels);
+    if (in_frames == 0) return {target_sr, target_ch, {}};
+    if (in.sample_rate == target_sr && in.channels == target_ch) return in;
+
+    // Step 1: channel map -> target_ch
+    std::vector<float> ch_buf(in_frames * size_t(target_ch), 0.0f);
+    for (size_t i = 0; i < in_frames; ++i) {
+        if (in.channels == target_ch) {
+            for (int c = 0; c < target_ch; ++c) ch_buf[i * size_t(target_ch) + c] = in.samples[i * size_t(in.channels) + c];
+        } else if (in.channels == 1) {
+            const float s = in.samples[i];
+            for (int c = 0; c < target_ch; ++c) ch_buf[i * size_t(target_ch) + c] = s;
+        } else if (target_ch == 1) {
+            float acc = 0.0f;
+            for (int c = 0; c < in.channels; ++c) acc += in.samples[i * size_t(in.channels) + c];
+            ch_buf[i] = acc / float(in.channels);
+        } else {
+            for (int c = 0; c < target_ch; ++c)
+                ch_buf[i * size_t(target_ch) + c] = in.samples[i * size_t(in.channels) + std::min(c, in.channels - 1)];
+        }
+    }
+    if (in.sample_rate == target_sr) return {target_sr, target_ch, std::move(ch_buf)};
+
+    // Step 2: linear resample to target_sr
+    const size_t out_frames =
+        std::max<size_t>(1, size_t(std::llround(double(in_frames) * double(target_sr) / double(in.sample_rate))));
+    std::vector<float> out(out_frames * size_t(target_ch), 0.0f);
+    const double ratio = double(in.sample_rate) / double(target_sr);
+    for (size_t i = 0; i < out_frames; ++i) {
+        const double pos = double(i) * ratio;
+        const size_t i0 = std::min(in_frames - 1, size_t(std::floor(pos)));
+        const size_t i1 = std::min(in_frames - 1, i0 + 1);
+        const float frac = float(pos - double(i0));
+        for (int c = 0; c < target_ch; ++c) {
+            const float a = ch_buf[i0 * size_t(target_ch) + c];
+            const float b = ch_buf[i1 * size_t(target_ch) + c];
+            out[i * size_t(target_ch) + c] = a + frac * (b - a);
+        }
+    }
+    return {target_sr, target_ch, std::move(out)};
+}
+
+// Parse PCM (16/24/32-bit int) or IEEE float32 RIFF/WAVE from a byte buffer.
+bool parse_wav_bytes(const uint8_t *data, size_t size, Audio &out) {
+    if (size < 44) return false;
+    if (std::memcmp(data, "RIFF", 4) != 0 || std::memcmp(data + 8, "WAVE", 4) != 0) return false;
+    uint16_t fmt_tag = 0, channels = 0, bits_per_sample = 0;
+    uint32_t sample_rate = 0;
+    bool have_fmt = false;
+    const uint8_t *pcm = nullptr;
+    size_t pcm_bytes = 0;
+    size_t pos = 12;
+    while (pos + 8 <= size) {
+        const uint8_t *id = data + pos;
+        const uint32_t chunk_sz = get_u32_le(data + pos + 4);
+        pos += 8;
+        if (pos > size) break;
+        const size_t avail = std::min<size_t>(chunk_sz, size - pos);
+        if (std::memcmp(id, "fmt ", 4) == 0 && avail >= 16) {
+            fmt_tag = get_u16_le(data + pos);
+            channels = get_u16_le(data + pos + 2);
+            sample_rate = get_u32_le(data + pos + 4);
+            bits_per_sample = get_u16_le(data + pos + 14);
+            if (fmt_tag == 0xFFFE && avail >= 40) {  // WAVE_FORMAT_EXTENSIBLE: subformat tag in first 2 bytes of GUID
+                fmt_tag = get_u16_le(data + pos + 24);
+            }
+            have_fmt = true;
+        } else if (std::memcmp(id, "data", 4) == 0) {
+            pcm = data + pos;
+            pcm_bytes = avail;
+        }
+        pos += chunk_sz + (chunk_sz & 1u);
+    }
+    if (!have_fmt || !pcm || channels == 0 || sample_rate == 0) return false;
+    const size_t bps = bits_per_sample / 8;
+    if (bps == 0) return false;
+    const size_t total_samples = pcm_bytes / bps;
+    const size_t frames = total_samples / size_t(channels);
+    const size_t count = frames * size_t(channels);
+    out.sample_rate = int(sample_rate);
+    out.channels = int(channels);
+    out.samples.resize(count);
+    if (fmt_tag == 1 && bits_per_sample == 16) {
+        for (size_t i = 0; i < count; ++i) {
+            const int16_t s = int16_t(get_u16_le(pcm + i * 2));
+            out.samples[i] = std::clamp(float(s) / 32768.0f, -1.0f, 1.0f);
+        }
+        return true;
+    }
+    if (fmt_tag == 1 && bits_per_sample == 24) {
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t *p = pcm + i * 3;
+            int32_t s = int32_t(p[0]) | (int32_t(p[1]) << 8) | (int32_t(p[2]) << 16);
+            if (s & 0x800000) s |= int32_t(0xFF000000u);
+            out.samples[i] = std::clamp(float(s) / 8388608.0f, -1.0f, 1.0f);
+        }
+        return true;
+    }
+    if (fmt_tag == 1 && bits_per_sample == 32) {
+        for (size_t i = 0; i < count; ++i) {
+            const int32_t s = int32_t(get_u32_le(pcm + i * 4));
+            out.samples[i] = std::clamp(float(double(s) / 2147483648.0), -1.0f, 1.0f);
+        }
+        return true;
+    }
+    if (fmt_tag == 3 && bits_per_sample == 32) {
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t bits = get_u32_le(pcm + i * 4);
+            float f = 0.0f;
+            std::memcpy(&f, &bits, 4);
+            out.samples[i] = std::clamp(f, -1.0f, 1.0f);
+        }
+        return true;
+    }
+    return false;
+}
+
+bool read_pipe_all(const std::string &cmd, std::vector<uint8_t> &out) {
+    out.clear();
+    struct sigaction ign {}, prev {};
+    ign.sa_handler = SIG_IGN;
+    sigemptyset(&ign.sa_mask);
+    sigaction(SIGPIPE, &ign, &prev);
+    FILE *p = popen(cmd.c_str(), "r");
+    bool ok = p != nullptr;
+    if (p) {
+        uint8_t buf[65536];
+        size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), p)) > 0) out.insert(out.end(), buf, buf + n);
+        const int rc = pclose(p);
+        ok = rc >= 0 && WIFEXITED(rc) && WEXITSTATUS(rc) == 0;
+    }
+    sigaction(SIGPIPE, &prev, nullptr);
+    return ok;
+}
+
+bool decode_audio_via_ffmpeg(const std::string &ffmpeg, const std::string &path, int target_sr, int target_ch,
+                             Audio &out, bool map_first_audio_only = false) {
+    std::string cmd = shell_quote(ffmpeg) + " -hide_banner -loglevel error -i " + shell_quote(path);
+    if (map_first_audio_only) cmd += " -map 0:a:0";
+    cmd += " -vn -f f32le -acodec pcm_f32le -ar " + std::to_string(target_sr) + " -ac " + std::to_string(target_ch) +
+           " pipe:1 2>/dev/null";
+    std::vector<uint8_t> raw;
+    if (!read_pipe_all(cmd, raw)) return false;
+    const size_t frame_bytes = size_t(target_ch) * sizeof(float);
+    const size_t frames = raw.size() / frame_bytes;
+    if (frames == 0) return false;
+    out.sample_rate = target_sr;
+    out.channels = target_ch;
+    out.samples.resize(frames * size_t(target_ch));
+    std::memcpy(out.samples.data(), raw.data(), out.samples.size() * sizeof(float));
+    for (float &v : out.samples) v = std::clamp(v, -1.0f, 1.0f);
+    return true;
+}
+
+bool probe_video_size(const std::string &ffmpeg, const std::string &path, int &w, int &h) {
+    w = h = 0;
+    const std::string ffprobe = ffprobe_executable(ffmpeg);
+    if (!ffprobe.empty()) {
+        const std::string cmd = shell_quote(ffprobe) +
+                                " -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 " +
+                                shell_quote(path) + " 2>/dev/null";
+        std::vector<uint8_t> raw;
+        if (read_pipe_all(cmd, raw) && !raw.empty()) {
+            std::string s(raw.begin(), raw.end());
+            int pw = 0, ph = 0;
+            if (std::sscanf(s.c_str(), "%dx%d", &pw, &ph) == 2 && pw > 0 && ph > 0) {
+                w = pw;
+                h = ph;
+                return true;
+            }
+        }
+    }
+    // Fallback: parse `Stream #0:... Video: ..., WxH` from `ffmpeg -i` stderr when ffprobe is absent.
+    const std::string cmd = shell_quote(ffmpeg) + " -hide_banner -i " + shell_quote(path) + " 2>&1";
+    std::vector<uint8_t> raw;
+    read_pipe_all(cmd, raw);  // ffmpeg -i without output exits non-zero; parse stderr regardless
+    const std::string text(raw.begin(), raw.end());
+    static const std::regex re(R"(Video:[^\n]*?,\s*([0-9]{2,5})x([0-9]{2,5}))");
+    std::smatch m;
+    if (std::regex_search(text, m, re)) {
+        w = std::stoi(m[1].str());
+        h = std::stoi(m[2].str());
+        return w > 0 && h > 0;
+    }
+    return false;
+}
+
+struct ScopedTempFile {
+    std::string path;
+    explicit ScopedTempFile(const std::string &bytes, const std::string &ext_hint) {
+        std::string clean_ext;
+        for (char c : ext_hint)
+            if (std::isalnum(static_cast<unsigned char>(c)) || c == '.') clean_ext.push_back(c);
+        if (clean_ext.empty() || clean_ext.front() != '.') clean_ext = ".bin";
+        char tmpl[] = "/tmp/axd_media_XXXXXX";
+        const int fd = ::mkstemp(tmpl);
+        if (fd < 0) fail("cannot create temporary media file");
+        ::close(fd);
+        path = std::string(tmpl) + clean_ext;
+        std::error_code ec;
+        std::filesystem::rename(tmpl, path, ec);
+        if (ec) {
+            ::unlink(tmpl);
+            fail("cannot rename temporary media file");
+        }
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        if (!f.write(bytes.data(), std::streamsize(bytes.size()))) {
+            std::filesystem::remove(path, ec);
+            fail("cannot write temporary media file");
+        }
+    }
+    ~ScopedTempFile() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
+};
+
+}  // namespace
+
+Audio load_audio(const std::string &path, int target_sample_rate, int target_channels) {
+    if (target_sample_rate <= 0 || target_channels <= 0) fail("audio target sample_rate and channels must be positive");
+    if (!std::filesystem::exists(path)) fail("audio file not found: " + path);
+
+    // Fast path: native RIFF/WAVE reader (exact match or ffmpeg-less fallback).
+    std::ifstream f(path, std::ios::binary);
+    if (!f) fail("cannot open audio file: " + path);
+    std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    Audio wav;
+    const bool is_wav = parse_wav_bytes(bytes.data(), bytes.size(), wav);
+    if (is_wav && wav.sample_rate == target_sample_rate) {
+        return convert_audio_host(wav, target_sample_rate, target_channels);
+    }
+
+    const std::string ffmpeg = ffmpeg_executable();
+    if (!ffmpeg.empty()) {
+        Audio dec;
+        if (decode_audio_via_ffmpeg(ffmpeg, path, target_sample_rate, target_channels, dec)) return dec;
+    }
+    if (is_wav) return convert_audio_host(wav, target_sample_rate, target_channels);
+    fail("cannot decode audio file " + path +
+         (ffmpeg.empty() ? " (ffmpeg not found; only uncompressed WAV is supported without ffmpeg)" : ""));
+}
+
+Audio decode_audio_bytes(const std::string &bytes, const std::string &ext_hint, int target_sample_rate,
+                         int target_channels) {
+    if (bytes.empty()) fail("audio payload is empty");
+    Audio wav;
+    const bool is_wav = parse_wav_bytes(reinterpret_cast<const uint8_t *>(bytes.data()), bytes.size(), wav);
+    if (is_wav && wav.sample_rate == target_sample_rate) {
+        return convert_audio_host(wav, target_sample_rate, target_channels);
+    }
+    const std::string ffmpeg = ffmpeg_executable();
+    if (!ffmpeg.empty()) {
+        ScopedTempFile tmp(bytes, ext_hint.empty() ? ".wav" : ext_hint);
+        Audio dec;
+        if (decode_audio_via_ffmpeg(ffmpeg, tmp.path, target_sample_rate, target_channels, dec)) return dec;
+    }
+    if (is_wav) return convert_audio_host(wav, target_sample_rate, target_channels);
+    fail("cannot decode audio bytes (provide WAV or ensure ffmpeg is installed)");
+}
+
+Video load_video(const std::string &path, int target_fps, bool load_audio_track, int max_frames) {
+    if (target_fps <= 0) fail("video target_fps must be positive");
+    if (!std::filesystem::exists(path)) fail("video file not found: " + path);
+    const std::string ffmpeg = ffmpeg_executable();
+    if (ffmpeg.empty()) fail("loading reference video " + path + " requires ffmpeg");
+
+    int w = 0, h = 0;
+    if (!probe_video_size(ffmpeg, path, w, h)) fail("cannot probe video dimensions from " + path);
+
+    std::string cmd = shell_quote(ffmpeg) + " -hide_banner -loglevel error -i " + shell_quote(path) +
+                      " -vf fps=" + std::to_string(target_fps);
+    if (max_frames > 0) cmd += " -frames:v " + std::to_string(max_frames);
+    cmd += " -f rawvideo -pix_fmt rgb24 pipe:1 2>/dev/null";
+    std::vector<uint8_t> raw;
+    if (!read_pipe_all(cmd, raw)) fail("ffmpeg failed to decode video frames from " + path);
+
+    const size_t frame_bytes = size_t(w) * size_t(h) * 3;
+    const size_t n_frames = frame_bytes ? raw.size() / frame_bytes : 0;
+    if (n_frames == 0) fail("decoded 0 video frames from " + path);
+
+    Video out;
+    out.width = w;
+    out.height = h;
+    out.fps = float(target_fps);
+    out.frames.resize(n_frames);
+    for (size_t i = 0; i < n_frames; ++i) {
+        auto &fr = out.frames[i];
+        fr.width = w;
+        fr.height = h;
+        fr.rgb.assign(raw.begin() + std::ptrdiff_t(i * frame_bytes),
+                      raw.begin() + std::ptrdiff_t((i + 1) * frame_bytes));
+    }
+
+    if (load_audio_track) {
+        Audio embedded;
+        if (decode_audio_via_ffmpeg(ffmpeg, path, 32000, 2, embedded, /*map_first_audio_only=*/true)) {
+            out.audio = std::move(embedded);
+        }
+    }
+    return out;
+}
+
+Video decode_video_bytes(const std::string &bytes, const std::string &ext_hint, int target_fps, bool load_audio_track,
+                         int max_frames) {
+    if (bytes.empty()) fail("video payload is empty");
+    ScopedTempFile tmp(bytes, ext_hint.empty() ? ".mp4" : ext_hint);
+    return load_video(tmp.path, target_fps, load_audio_track, max_frames);
 }
 
 }  // namespace axd
