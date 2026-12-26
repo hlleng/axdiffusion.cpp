@@ -140,11 +140,15 @@ std::vector<uint16_t> TextEncoder::encode(const std::vector<int32_t> &ids,
             }
     }
 
-    static const char *kAttn[] = {"x_norm_w", "w_q", "w_scale_q", "w_scale2_q", "w_zeropoint_q", "w_k", "w_scale_k",
-                                  "w_scale2_k", "w_zeropoint_k", "w_v", "w_scale_v", "w_scale2_v", "w_zeropoint_v",
-                                  "q_norm_w", "k_norm_w", "w_o", "w_scale_o", "w_scale2_o", "w_zeropoint_o"};
-    static const char *kMlp[] = {"w_norm", "w1", "w_scale1", "w_scale2_1", "w2", "w_scale2", "w_scale2_2", "w3",
-                                 "w_scale3", "w_scale2_3", "w_zp_scale1", "w_zp_scale2", "w_zp_scale3", "input_permutation"};
+    static const char *kAttn4[] = {"x_norm_w", "w_q", "w_scale_q", "w_scale2_q", "w_zeropoint_q", "w_k", "w_scale_k",
+                                   "w_scale2_k", "w_zeropoint_k", "w_v", "w_scale_v", "w_scale2_v", "w_zeropoint_v",
+                                   "q_norm_w", "k_norm_w", "w_o", "w_scale_o", "w_scale2_o", "w_zeropoint_o"};
+    static const char *kMlp4[] = {"w_norm", "w1", "w_scale1", "w_scale2_1", "w2", "w_scale2", "w_scale2_2", "w3",
+                                  "w_scale3", "w_scale2_3", "w_zp_scale1", "w_zp_scale2", "w_zp_scale3", "input_permutation"};
+    static const char *kAttn8[] = {"x_norm_w", "w_q", "w_scale_q", "w_k", "w_scale_k", "w_v", "w_scale_v",
+                                   "q_norm_w", "k_norm_w", "w_o", "w_scale_o"};
+    static const char *kMlp8[] = {"w_norm", "w1", "w_scale1", "w2", "w_scale2", "w3", "w_scale3"};
+    const size_t kv_page_bytes = size_t(2) * kTextPage * 8 * kTextHeadDim * 2;
     // low memory: one pass over the layers, read ahead from disk
     struct StreamPass {
         LayerStreamer *s;
@@ -171,9 +175,17 @@ std::vector<uint16_t> TextEncoder::encode(const std::vector<int32_t> &ids,
         } layer{w_, slot, l};
         Bindings a = {{"cos", cos_}, {"sin", sin_}, {"paged_kv_cache", kv_cache_}, {"indices", indices_},
                       {"kv_write_page_cursor", zero_}};
-        for (const char *k : kAttn) a[k] = layer.get(k);
+        if (w_.mxfp8) {
+            for (const char *k : kAttn8) a[k] = layer.get(k);
+        } else {
+            for (const char *k : kAttn4) a[k] = layer.get(k);
+        }
         Bindings m;
-        for (const char *k : kMlp) m[k] = layer.get(k);
+        if (w_.mxfp8) {
+            for (const char *k : kMlp8) m[k] = layer.get(k);
+        } else {
+            for (const char *k : kMlp4) m[k] = layer.get(k);
+        }
         for (int p = 0; p < pages; ++p) {
             a["x"] = page_x(p);
             a["position_ids"] = ctrl(p, kCtrlPositions, 3 * kTextPage * 4);
@@ -186,7 +198,11 @@ std::vector<uint16_t> TextEncoder::encode(const std::vector<int32_t> &ids,
                 a["post_residual_addition"] =
                     deepstack_.buf().view((size_t(ds_slot[p]) * 3 + (l - 1)) * page_bytes, page_bytes);
             }
-            attn->submit(*stream_, a, {{"output", pages_attn_}, {"kv_page_out", kv_page_out_}});
+            // MXFP8 attention kernels emit the current page's K/V directly to kv_page_out; bind page p of
+            // kv_cache_ so subsequent pages (p+1..) read it cleanly with zero extra copy.
+            const Buf kv_out = w_.mxfp8 ? kv_cache_.buf().view(size_t(p) * kv_page_bytes, kv_page_bytes)
+                                        : kv_page_out_.buf();
+            attn->submit(*stream_, a, {{"output", pages_attn_}, {"kv_page_out", kv_out}});
             m["x"] = pages_attn_;
             mlp_->submit(*stream_, m, {{"output", page_x(p)}});
         }
@@ -227,7 +243,7 @@ std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir, bool deferre
         banks.push_back(w->embed_bank.get());
     }
     // kernel input name -> tensor name in the layer file
-    static const std::pair<const char *, const char *> kMap[] = {
+    static const std::pair<const char *, const char *> kMap4[] = {
         {"x_norm_w", "attention.w_norm_attn"}, {"w_q", "attention.w_q"},
         {"w_scale_q", "attention.w_scale_q"}, {"w_scale2_q", "attention.w_scale2_q"},
         {"w_zeropoint_q", "attention.w_zeropoint_q"}, {"w_k", "attention.w_k"},
@@ -244,19 +260,36 @@ std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir, bool deferre
         {"w_zp_scale1", "mlp.w_zp_scale1"}, {"w_zp_scale2", "mlp.w_zp_scale2"},
         {"w_zp_scale3", "mlp.w_zp_scale3"}, {"input_permutation", "mlp.input_permutation"},
     };
+    static const std::pair<const char *, const char *> kMap8[] = {
+        {"x_norm_w", "attention.w_norm_attn"}, {"w_q", "attention.w_q"},
+        {"w_scale_q", "attention.w_scale_q"}, {"w_k", "attention.w_k"},
+        {"w_scale_k", "attention.w_scale_k"}, {"w_v", "attention.w_v"},
+        {"w_scale_v", "attention.w_scale_v"}, {"q_norm_w", "attention.w_norm_q"},
+        {"k_norm_w", "attention.w_norm_k"}, {"w_o", "attention.w_o"},
+        {"w_scale_o", "attention.w_scale_o"}, {"w_norm", "mlp.w_norm"},
+        {"w1", "mlp.w1"}, {"w_scale1", "mlp.w_scale1"},
+        {"w2", "mlp.w2"}, {"w_scale2", "mlp.w_scale2"},
+        {"w3", "mlp.w3"}, {"w_scale3", "mlp.w_scale3"},
+    };
     for (int i = 0; i < kTextLayers; ++i) {
         char rel[64];
         std::snprintf(rel, sizeof(rel), "text_encoder/layers/layer_%03d.safetensors", i);
         files.push_back(std::make_unique<SafeTensors>(dir.file(rel)));
+        if (i == 0) {
+            w->mxfp8 = !files.back()->has("attention.w_scale2_q");
+            AXD_LOG("text encoder format: %s", w->mxfp8 ? "MXFP8_E4M3 (8-bit)" : "NVFP4 (4-bit)");
+        }
+        const auto *kmap = w->mxfp8 ? kMap8 : kMap4;
+        const size_t kmap_n = w->mxfp8 ? (sizeof(kMap8) / sizeof(kMap8[0])) : (sizeof(kMap4) / sizeof(kMap4[0]));
         if (deferred) {
             LayerStreamer::Layer ranges;
             std::map<std::string, TextWeights::Range> index;
             size_t slot_end = 0;
-            for (auto &kv : kMap) {
-                auto &t = files.back()->get(kv.second);
+            for (size_t k = 0; k < kmap_n; ++k) {
+                auto &t = files.back()->get(kmap[k].second);
                 const size_t at = (slot_end + 255) / 256 * 256;
                 ranges.push_back({files.back()->fd(), files.back()->file_offset(t), t.nbytes, at});
-                index[kv.first] = {at, t.nbytes};
+                index[kmap[k].first] = {at, t.nbytes};
                 slot_end = at + t.nbytes;
             }
             w->layer_ranges.push_back(std::move(ranges));
@@ -264,9 +297,9 @@ std::unique_ptr<TextWeights> load_text_weights(const ModelDir &dir, bool deferre
             continue;
         }
         auto bank = std::make_unique<TensorBank>("text-layer-" + std::to_string(i));
-        for (auto &kv : kMap) {
-            auto &t = files.back()->get(kv.second);
-            bank->add_file(kv.first, files.back()->fd(), files.back()->file_offset(t), t.nbytes);
+        for (size_t k = 0; k < kmap_n; ++k) {
+            auto &t = files.back()->get(kmap[k].second);
+            bank->add_file(kmap[k].first, files.back()->fd(), files.back()->file_offset(t), t.nbytes);
         }
         banks.push_back(bank.get());
         w->layers.push_back(std::move(bank));

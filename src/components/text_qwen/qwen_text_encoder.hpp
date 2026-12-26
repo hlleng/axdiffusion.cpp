@@ -23,6 +23,7 @@ constexpr int kTextPage = 256;
 constexpr int kTextPages = 32;       // paged kernels: KV cache capacity (8192 tokens)
 
 struct TextWeights {
+    bool mxfp8 = false;                               // true: native 8-bit MXFP8_E4M3 + E8M0 scales; false: 4-bit NVFP4
     std::unique_ptr<TensorBank> embed_bank;           // "weight": [vocab,5120] bf16
     std::vector<std::unique_ptr<TensorBank>> layers;  // kernel input name -> buffer
     // Low-memory serving: `layers` stays empty. The embedding is placed in an arena and loaded per request, and
