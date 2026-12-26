@@ -211,9 +211,8 @@ NPU 内存峰值 30.8–33.6 GiB。这两档适合先试提示词和构图，画
 15 秒预设分两阶段：先在 672×384 上 4 步生成全片，潜空间放大 2 倍并转到精修模型（LTX-2.5）的潜空间，
 在 1344×768 上精修 3 步（只精修画面，音频来自第一阶段），再由精修模型的视频解码器出片；首帧生视频时首帧在
 1344×768 上编码并在精修中保持不变。它只在低内存模式下可用，常驻进程请求它会直接报错。
-5 秒 1344×768 在低内存模式下走同样的两阶段流程（121 帧），精修从较低的噪声起步（sigma 0.725、0.421875、0，2 步），
-保留第一阶段的主体和构图，比单阶段（常驻 521 s）快约 3.7 倍；常驻进程里这个尺寸仍用单阶段预设。
-其余预设在低内存模式下仍是单阶段，耗时与常驻模式相当。
+5 秒 1344×768 在低内存模式下默认走两阶段流程（121 帧），精修从较低的噪声起步（sigma 0.725、0.421875、0，2 步），
+保留第一阶段的主体和构图；如需在 `--memory low` 下强制走纯 H3 单阶段 768p（Sol VAE 直出），可传入 `--single-stage`（HTTP API 为 `"single_stage": true`）。
 低内存模式需要模型目录里的 `dit_fp8/`（逐层读入的 DiT），两阶段预设还需要 `refine/`；
 `export/add_two_stage.py` 把这两部分和对应 kernel、预设加进已有的模型目录。
 
@@ -221,8 +220,37 @@ NPU 内存峰值 30.8–33.6 GiB。这两档适合先试提示词和构图，画
 ./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --memory low --task txt2video \
     --prompt "A golden retriever runs along a sunny beach, waves rolling in, the camera follows at dog height" \
     --resolution 1344x768 --duration 15 --out beach_15s.mp4
-# 5 秒两阶段：--duration 5
+# 5 秒两阶段：--duration 5；强制单阶段 768p：加 --single-stage
 ```
+
+### 扩展增强能力（动态视频 LoRA / 8-bit MXFP8 文本 / `kv81920` / 多模态 Ref2VA）
+
+本仓库在官方 `AXERA-TECH/axdiffusion.cpp` 基础上扩展了三阶段全链路能力（配合预构建模型包 [`hlleng/MiniMax-H3-AX8860`](https://huggingface.co/hlleng/MiniMax-H3-AX8860) 与 ComfyUI 插件 [`hlleng/comfyui-ax-minimax-h3`](https://github.com/hlleng/comfyui-ax-minimax-h3) 开箱即用）：
+
+1. **动态视频 LoRA 与多 LoRA 堆叠**：支持 ComfyUI / Diffusers / Kohya 格式 `.safetensors`（如 8-step Turbo、6-step Pika Flex、CharacterSwap），支持 `--steps 1..50`、多 LoRA 实时拼接与低内存双 Gram 截断 SVD（无 OOM），以及单模型目录 Hybrid `b25-49` 同服支持 `txt2video` + `img2video` + `ref2video`。
+2. **原生 8-bit `MXFP8` Qwen3-VL-32B 文本编码器**：自动检测模型目录中 4-bit NVFP4 或 8-bit `MXFP8_E4M3` 权重与对应 NPU4 核（CMM 仅增 `~0.11 GiB`，50 层累计余弦 `0.999924`），显著提升复杂多主体中文提示词遵循度。
+3. **长序列 `kv65536 / kv81920` 与三模态 Ref2VA（参考图 + 参考视频 + 参考音频）**：支持 `--ref-video`（3D 视频 VAE NPU1 编码）与 `--ref-audio`（W8A16 音频 VAE NPU4 编码），并在提示词中通过 `<Picture 1>` / `<Video 1>` / `<Audio 1>` 组合控制人物、白模运镜与参考声场；长序列 `kv65536 / kv81920` 核可突破 `51,200` 行上限（支持 `768p 8s` 与复杂多模态参考）。
+
+```bash
+# 动态 8-step Turbo LoRA + 单阶段 768p（低内存峰值 ~7.8 GiB）
+./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --memory low --task txt2video \
+    --single-stage --resolution 1344x768 --duration 3 --steps 8 \
+    --lora-dir models/loras --lora minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16:1.0 \
+    --prompt "A cinematic Parisian street fashion shot at golden hour" --seed 42 --out out_768p_8step.mp4
+
+# 三模态 Ref2VA（参考图 + 白模运动视频 + 参考音频）
+./build/axdiffusion-cli --model models/MiniMax-H3-AX8860 --memory low --task ref2video \
+    --single-stage --resolution 1344x768 --duration 3 --steps 4 \
+    --image ref_character.png --ref-video white_model_orbit_3s.mp4 --ref-audio ref_audio_cafe_3s.wav \
+    --prompt "Follow the motion and camera orbit of <Video 1>, featuring the woman from <Picture 1>, with ambient music matching <Audio 1>" \
+    --seed 42 --out out_ref2va_768p.mp4
+```
+
+配套模型转换与编译工具均位于 [`export/`](export/)：
+- `export/convert_comfy_to_dit_fp8.py` / `export/extract_ref2va_adaln.py`：ComfyUI FP8/INT8-ConvRot/BF16 → `dit_fp8/` 与 Hybrid `b25-49` AdaLN 拼接
+- `export/compile_qwen3vl_mxfp8_kernels.py` / `export/export_qwen3vl_mxfp8.py`：8-bit `MXFP8` Qwen3-VL NPU4 核编译与 50 层权重导出
+- `export/compile_dit_stream_kv.py`：`kv65536 / kv81920` 流式 DiT NPU4 核编译
+- `export/export_ref2va_audio_vae_encoder.py` / `export/export_ref2va_video_vae_encoder.py` / `export/verify_ref2va_axmodels.py`：Ref2VA 音频/3D 视频 VAE 编码器导出、编译与仿真校验
 
 文生视频和首帧生视频用一个模型目录，参考图生视频使用另一套 DiT 权重，是另一个模型目录。两个目录各自完整，
 结构与图像模型目录相同（`axdiffusion.json`、`axmodels/`、`config/`、`dit/`、`text_encoder/`、`vit/`、`vae/`）：
